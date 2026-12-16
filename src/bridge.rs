@@ -11,8 +11,6 @@ pub struct DetectedClient {
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    pub hide_menubar: bool,
-    pub auto_hide_live_activity: bool,
     pub verbose: bool,
     pub excluded_bundles: Vec<String>,
 }
@@ -20,8 +18,6 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            hide_menubar: true,
-            auto_hide_live_activity: true,
             verbose: false,
             excluded_bundles: vec![DEFAULT_EXCLUDED_BUNDLE_ID.to_owned()],
         }
@@ -30,8 +26,6 @@ impl Default for DaemonConfig {
 
 #[repr(C)]
 struct RawDaemonConfig {
-    hide_menubar: bool,
-    auto_hide_live_activity: bool,
     verbose: bool,
     excluded_bundles: *const *const c_char,
     excluded_bundles_len: usize,
@@ -45,7 +39,7 @@ unsafe extern "C" {
     fn nolive_controlcenter_access_granted() -> bool;
     fn nolive_request_required_access() -> bool;
     fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
-    fn nolive_allowlist_restore(bundle_id: *const c_char) -> bool;
+    fn nolive_allowlist_restore(bundle_ids: *const *const c_char, bundle_ids_len: usize) -> bool;
     fn nolive_restore_live_activities() -> i32;
     fn nolive_migrate_legacy_preferences();
     fn nolive_remove_saved_access();
@@ -95,11 +89,16 @@ pub fn is_allowlist_disallowed(bundle_id: &str) -> Option<bool> {
     }
 }
 
-pub fn restore_allowlist_entry(bundle_id: &str) -> bool {
-    let Ok(c_id) = CString::new(bundle_id) else {
+pub fn restore_allowlist_entries(bundle_ids: &[String]) -> bool {
+    let c_ids: Vec<CString> = bundle_ids
+        .iter()
+        .filter_map(|s| CString::new(s.as_str()).ok())
+        .collect();
+    if c_ids.is_empty() {
         return false;
-    };
-    unsafe { nolive_allowlist_restore(c_id.as_ptr()) }
+    }
+    let ptrs: Vec<*const c_char> = c_ids.iter().map(|s| s.as_ptr()).collect();
+    unsafe { nolive_allowlist_restore(ptrs.as_ptr(), ptrs.len()) }
 }
 
 /// `1` if at least one Live Activity was shown again, `0` if there was nothing
@@ -230,8 +229,6 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
     let excluded_ptrs: Vec<*const c_char> = excluded_c.iter().map(|s| s.as_ptr()).collect();
 
     let raw = RawDaemonConfig {
-        hide_menubar: cfg.hide_menubar,
-        auto_hide_live_activity: cfg.auto_hide_live_activity,
         verbose: cfg.verbose,
         excluded_bundles: excluded_ptrs.as_ptr(),
         excluded_bundles_len: excluded_ptrs.len(),

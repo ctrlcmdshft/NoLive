@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 pub use crate::install_path::BUNDLE_ID;
 
@@ -89,6 +91,84 @@ pub fn xml_escape(input: &str) -> String {
         }
     }
     out
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Extracts `--exclude <BUNDLE_ID>` values recorded in a LaunchAgent plist.
+/// Values that are not safe bundle identifiers are dropped.
+pub fn extract_excluded_bundles_from_plist(xml: &str) -> Vec<String> {
+    let Some(key_pos) = xml.find("<key>ProgramArguments</key>") else {
+        return Vec::new();
+    };
+    let after_key = &xml[key_pos..];
+    let Some(arr_start) = after_key.find("<array>") else {
+        return Vec::new();
+    };
+    let after_arr = &after_key[arr_start + "<array>".len()..];
+    let Some(arr_end) = after_arr.find("</array>") else {
+        return Vec::new();
+    };
+    let body = &after_arr[..arr_end];
+
+    let mut args = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("<string>") {
+        let content = &rest[start + "<string>".len()..];
+        let Some(end) = content.find("</string>") else {
+            break;
+        };
+        args.push(xml_unescape(&content[..end]));
+        rest = &content[end + "</string>".len()..];
+    }
+
+    let mut excluded = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--exclude"
+            && let Some(bundle_id) = args.get(i + 1)
+            && crate::install_path::is_safe_bundle_id(bundle_id)
+            && !excluded.iter().any(|b| b == bundle_id)
+        {
+            excluded.push(bundle_id.clone());
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    excluded
+}
+
+pub fn read_installed_excluded_bundles() -> Vec<String> {
+    let Ok(path) = plist_path() else {
+        return Vec::new();
+    };
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .map(|xml| extract_excluded_bundles_from_plist(&xml))
+        .unwrap_or_default()
+}
+
+fn wait_until_unloaded() {
+    for _ in 0..20 {
+        if !is_loaded() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn path_is_safe_text(path: &Path) -> bool {
@@ -308,6 +388,7 @@ pub fn stop() -> Result<bool, String> {
     let service = service_target(AGENT_LABEL);
     let _ = launchctl(&["disable", &service]);
     let _ = launchctl(&["bootout", &service]);
+    wait_until_unloaded();
     Ok(was_running)
 }
 
@@ -316,6 +397,7 @@ pub fn uninstall() -> Result<Option<PathBuf>, String> {
     let service = service_target(AGENT_LABEL);
     let _ = launchctl(&["bootout", &service]);
     let _ = launchctl(&["disable", &service]);
+    wait_until_unloaded();
     retire_legacy_agents()?;
 
     let home = home_dir()?;
@@ -377,6 +459,38 @@ mod tests {
         assert!(plist.contains("<string>--exclude</string>"));
         assert!(plist.contains("<string>com.example.foo</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn extracts_only_safe_excluded_bundles() {
+        let plist = render_plist(
+            Path::new("/Applications/NoLive.app/Contents/MacOS/nolive"),
+            &[
+                "--exclude".to_owned(),
+                "com.example.foo".to_owned(),
+                "--verbose".to_owned(),
+                "--exclude".to_owned(),
+                "com.example.bar".to_owned(),
+                "--exclude".to_owned(),
+                "com.example.foo".to_owned(),
+                "--exclude".to_owned(),
+                "/usr/libexec/GamePolicyAgent".to_owned(),
+                "--exclude".to_owned(),
+                "com.example.bad id".to_owned(),
+            ],
+            Path::new("/Users/test/Library/Logs/NoLive.log"),
+        );
+        assert_eq!(
+            extract_excluded_bundles_from_plist(&plist),
+            vec!["com.example.foo", "com.example.bar"]
+        );
+
+        let plain = render_plist(
+            Path::new("/Applications/NoLive.app/Contents/MacOS/nolive"),
+            &[],
+            Path::new("/Users/test/Library/Logs/NoLive.log"),
+        );
+        assert!(extract_excluded_bundles_from_plist(&plain).is_empty());
     }
 
     #[test]

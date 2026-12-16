@@ -109,8 +109,6 @@ nolive show [CLIENT_ID...]    # Restore Live Activity for all detected apps (or 
 
 Pass extra flags to `nolive install` or `nolive daemon`:
 
-- `--live-only` — Only auto-hide Live Activities (do not hide the fallback menu bar icon)
-- `--menubar-only` — Only hide the fallback menu bar icon (do not auto-hide new Live Activities)
 - `--exclude <BUNDLE_ID>` — Hide an additional app's menu bar icon via Control Center's allowlist (repeatable)
 - `--verbose` — Log daemon events to stderr
 
