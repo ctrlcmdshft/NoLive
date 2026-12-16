@@ -307,14 +307,24 @@ mod security_tests {
         fs::write(&inside, b"no").unwrap();
         let _cleanup = scopeguard_remove(&root);
 
-        assert!(matches(&link, &prefs, true));
+        assert!(!matches(&link, &prefs, true));
         assert!(!matches(&other, &prefs, true));
         assert!(!matches(&inside, &prefs, true));
         assert!(!matches(&prefs, &prefs, false));
-        assert!(matches(&file_link, &plist, false));
+        assert!(matches(&prefs, &prefs, true));
+        assert!(matches(&plist, &plist, false));
+        assert!(!matches(&file_link, &plist, false));
         assert!(!matches(&inside, &plist, false));
         let via_dotdot = prefs.join("../Preferences");
         assert!(matches(&via_dotdot, &prefs, true));
+        let different_case = prefs.join("COM.APPLE.UNIVERSALACCESS.PLIST");
+        assert!(matches(&different_case, &plist, false));
+        let prefs_alias = root.join("Prefs2");
+        fs::create_dir(&prefs_alias).unwrap();
+        let linked_plist = prefs_alias.join("com.apple.universalaccess.plist");
+        symlink(&plist, &linked_plist).unwrap();
+        assert!(!matches(&linked_plist, &plist, false));
+        assert!(!matches(&linked_plist, &linked_plist, false));
     }
 
     struct RemoveOnDrop(PathBuf);

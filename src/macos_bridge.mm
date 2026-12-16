@@ -154,7 +154,27 @@ static CFStringRef const kTrackedApplicationsKey = CFSTR("trackedApplications");
 static CFStringRef const kAXVisualSupportBundleID = CFSTR("com.apple.accessibility.AXVisualSupportAgent");
 static CFStringRef const kStatusItemVisibleCCKey = CFSTR("NSStatusItem VisibleCC Item-0");
 
-static NSString *canonical_existing_path(NSString *path) {
+static BOOL nolive_debug_enabled(void) {
+    const char *value = ::getenv("NOLIVE_DEBUG");
+    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+static void nolive_debug_paths(const char *where, NSString *candidate, NSString *expected) {
+    if (!nolive_debug_enabled()) return;
+    fprintf(stderr, "[nolive] %s\n  candidate: %s\n  expected:  %s\n",
+            where ? where : "path",
+            candidate.UTF8String ?: "(null)",
+            expected.UTF8String ?: "(null)");
+}
+
+static void nolive_reject_selection(NSString *expected, NSString *picked, const char *why) {
+    fprintf(stderr, "nolive: rejected preferences selection (%s)\n  expected: %s\n  picked:   %s\n",
+            why ? why : "path mismatch",
+            expected.UTF8String ?: "(unknown)",
+            picked.UTF8String ?: "(none)");
+}
+
+static NSString *realpath_utf8(NSString *path) {
     if (path.length == 0) return nil;
     char resolved[PATH_MAX];
     if (realpath(path.fileSystemRepresentation, resolved) == nullptr) return nil;
@@ -162,35 +182,91 @@ static NSString *canonical_existing_path(NSString *path) {
     return out.length > 0 ? out : nil;
 }
 
-static BOOL paths_are_exact_target(NSString *candidate, NSString *expected, BOOL expectDirectory) {
-    NSString *left = canonical_existing_path(candidate);
-    NSString *right = canonical_existing_path(expected);
-    if (left.length == 0 || right.length == 0 || ![left isEqualToString:right]) return NO;
-    struct stat st;
-    if (stat(right.fileSystemRepresentation, &st) != 0) return NO;
-    if (expectDirectory) return S_ISDIR(st.st_mode) ? YES : NO;
-    return S_ISREG(st.st_mode) ? YES : NO;
-}
-
-static BOOL canonical_is_under_home(NSString *canonical) {
-    NSString *home = canonical_existing_path(NSHomeDirectory());
-    if (home.length == 0 || canonical.length == 0) return NO;
-    return [canonical hasPrefix:[home stringByAppendingString:@"/"]];
-}
-
-static BOOL canonical_has_required_suffix(NSString *canonical, BOOL expectDirectory) {
-    if (expectDirectory) {
-        return [canonical hasSuffix:
-            @"/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"];
+// Resolve the nearest ancestor that realpath can read, then append the remaining
+// components. The leaf itself is never passed to realpath or stat, because a
+// TCC-protected preferences file or folder can make those calls fail.
+static NSString *compose_path_without_leaf_stat(NSString *path) {
+    if (path.length == 0 || [path isEqualToString:@"/"]) return nil;
+    NSString *suffix = path.lastPathComponent;
+    NSString *cursor = path.stringByDeletingLastPathComponent;
+    if (suffix.length == 0 || [suffix isEqualToString:@"/"] || cursor.length == 0) return nil;
+    while (cursor.length > 0) {
+        NSString *resolved = realpath_utf8(cursor);
+        if (resolved.length > 0) {
+            return [resolved stringByAppendingPathComponent:suffix];
+        }
+        if ([cursor isEqualToString:@"/"] || cursor.length <= 1) break;
+        NSString *next = cursor.lastPathComponent;
+        if (next.length == 0 || [next isEqualToString:@"/"]) break;
+        suffix = [next stringByAppendingPathComponent:suffix];
+        NSString *parent = cursor.stringByDeletingLastPathComponent;
+        if (parent.length == 0 || [parent isEqualToString:cursor]) break;
+        cursor = parent;
     }
-    return [canonical hasSuffix:@"/Library/Preferences/com.apple.universalaccess.plist"];
+    return nil;
+}
+
+static BOOL paths_equal_case_insensitive(NSString *left, NSString *right) {
+    if (left.length == 0 || right.length == 0) return NO;
+    return [left caseInsensitiveCompare:right] == NSOrderedSame;
+}
+
+static BOOL path_is_under_home(NSString *path) {
+    NSString *home = realpath_utf8(NSHomeDirectory());
+    if (home.length == 0 || path.length == 0) return NO;
+    NSString *prefix = [home stringByAppendingString:@"/"];
+    return [path.lowercaseString hasPrefix:prefix.lowercaseString];
+}
+
+static BOOL path_has_required_suffix(NSString *path, BOOL expectDirectory) {
+    NSString *suffix = expectDirectory
+        ? @"/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"
+        : @"/Library/Preferences/com.apple.universalaccess.plist";
+    if (path.length < suffix.length) return NO;
+    NSString *tail = [path substringFromIndex:path.length - suffix.length];
+    return [tail caseInsensitiveCompare:suffix] == NSOrderedSame;
+}
+
+static BOOL path_is_symlink(NSString *path) {
+    if (path.length == 0) return NO;
+    struct stat st;
+    return lstat(path.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+static BOOL paths_are_exact_target(NSString *candidate, NSString *expected, BOOL expectDirectory) {
+    if (path_is_symlink(candidate)) return NO;
+    NSString *left = compose_path_without_leaf_stat(candidate);
+    NSString *right = compose_path_without_leaf_stat(expected);
+    if (!paths_equal_case_insensitive(left, right)) {
+        NSString *stdLeft = [NSURL fileURLWithPath:candidate ?: @""].URLByStandardizingPath.path;
+        NSString *stdRight = [NSURL fileURLWithPath:expected ?: @""].URLByStandardizingPath.path;
+        if (!paths_equal_case_insensitive(stdLeft, stdRight)) return NO;
+        left = stdLeft;
+    }
+    if (left.length == 0) return NO;
+    struct stat st;
+    if (lstat(candidate.fileSystemRepresentation, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) return NO;
+        if (expectDirectory) return S_ISDIR(st.st_mode) ? YES : NO;
+        return S_ISREG(st.st_mode) ? YES : NO;
+    }
+    return YES;
 }
 
 static BOOL bookmark_target_is_allowed(NSString *candidate, NSString *expected, BOOL expectDirectory) {
     if (!paths_are_exact_target(candidate, expected, expectDirectory)) return NO;
-    NSString *canonical = canonical_existing_path(expected);
-    if (!canonical_is_under_home(canonical)) return NO;
-    return canonical_has_required_suffix(canonical, expectDirectory);
+    NSString *composed = compose_path_without_leaf_stat(expected);
+    if (!path_is_under_home(composed)) return NO;
+    return path_has_required_suffix(composed, expectDirectory);
+}
+
+static BOOL url_is_symlink(NSURL *url) {
+    if (!url.isFileURL) return NO;
+    NSNumber *flag = nil;
+    if ([url getResourceValue:&flag forKey:NSURLIsSymbolicLinkKey error:nil] && flag.boolValue) {
+        return YES;
+    }
+    return path_is_symlink(url.path);
 }
 
 @interface NoLiveTargetPathPanelDelegate : NSObject <NSOpenSavePanelDelegate>
@@ -201,26 +277,18 @@ static BOOL bookmark_target_is_allowed(NSString *candidate, NSString *expected, 
 @implementation NoLiveTargetPathPanelDelegate
 - (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
     (void)sender;
-    if (!url.isFileURL || self.allowedCanonicalPath.length == 0) return NO;
-    NSString *candidate = canonical_existing_path(url.path);
-    if (candidate.length == 0) return NO;
-    if ([candidate isEqualToString:self.allowedCanonicalPath]) return YES;
-    return [self.allowedCanonicalPath hasPrefix:[candidate stringByAppendingString:@"/"]];
-}
-
-- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)outError {
-    (void)sender;
-    if (url.isFileURL &&
-        bookmark_target_is_allowed(url.path, self.allowedCanonicalPath, self.expectDirectory)) {
+    nolive_debug_paths("shouldEnableURL", url.path, self.allowedCanonicalPath);
+    if (!url.isFileURL || self.allowedCanonicalPath.length == 0) return YES;
+    NSString *expectedLeaf = self.allowedCanonicalPath.lastPathComponent;
+    if (expectedLeaf.length > 0 &&
+        [url.lastPathComponent caseInsensitiveCompare:expectedLeaf] == NSOrderedSame) {
         return YES;
     }
-    if (outError) {
-        *outError = [NSError errorWithDomain:NSCocoaErrorDomain
-                                         code:NSFileReadNoPermissionError
-                                     userInfo:@{
-            NSLocalizedDescriptionKey: @"Choose the exact preferences item requested."
-        }];
-    }
+    NSString *candidate = compose_path_without_leaf_stat(url.path);
+    if (candidate.length == 0) return YES;
+    if (paths_equal_case_insensitive(candidate, self.allowedCanonicalPath)) return YES;
+    NSString *prefix = [candidate stringByAppendingString:@"/"];
+    if ([self.allowedCanonicalPath.lowercaseString hasPrefix:prefix.lowercaseString]) return YES;
     return NO;
 }
 @end
@@ -235,8 +303,9 @@ static void remove_bookmark_for_key(NSString *defaultsKey) {
 static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey,
                                                NSString *expectedPath,
                                                BOOL expectDirectory) {
-    NSString *expected = canonical_existing_path(expectedPath);
-    if (expected.length == 0 || !bookmark_target_is_allowed(expected, expected, expectDirectory)) {
+    NSString *expected = compose_path_without_leaf_stat(expectedPath);
+    if (expected.length == 0 || !path_is_under_home(expected) ||
+        !path_has_required_suffix(expected, expectDirectory)) {
         return nil;
     }
 
@@ -259,12 +328,20 @@ static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey,
                             bookmarkDataIsStale:&isStale
                                           error:&err];
     }
-    if (!url.isFileURL || !bookmark_target_is_allowed(url.path, expected, expectDirectory)) {
+    nolive_debug_paths("stored bookmark", url.path, expected);
+    if (!url.isFileURL || !bookmark_target_is_allowed(url.path, expectedPath, expectDirectory)) {
+        nolive_reject_selection(expected, url.path, "stored bookmark");
         remove_bookmark_for_key(defaultsKey);
         return nil;
     }
 
     [url startAccessingSecurityScopedResource];
+    if (url_is_symlink(url)) {
+        nolive_reject_selection(expected, url.path, "stored bookmark is a symlink");
+        [url stopAccessingSecurityScopedResource];
+        remove_bookmark_for_key(defaultsKey);
+        return nil;
+    }
     if (isStale) {
         NSData *refreshed = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
                           includingResourceValuesForKeys:nil
@@ -375,20 +452,25 @@ static BOOL request_scoped_access(NSString *expectedPath,
     }
     if (scoped) [scoped stopAccessingSecurityScopedResource];
 
-    NSString *canonical = canonical_existing_path(expectedPath);
-    if (!bookmark_target_is_allowed(canonical, canonical, expectDirectory)) return NO;
+    NSString *expected = compose_path_without_leaf_stat(expectedPath);
+    if (expected.length == 0 || !path_is_under_home(expected) ||
+        !path_has_required_suffix(expected, expectDirectory)) {
+        fprintf(stderr, "nolive: refusing to open the preferences panel for %s\n",
+                expectedPath.UTF8String ?: "(null)");
+        return NO;
+    }
 
     int flags = O_CLOEXEC | O_NOFOLLOW | (expectDirectory ? (O_RDONLY | O_DIRECTORY) : O_RDWR);
     [NSApp activateIgnoringOtherApps:YES];
-    int fd = open(canonical.fileSystemRepresentation, flags);
+    int fd = open(expected.fileSystemRepresentation, flags);
     if (fd >= 0) {
         close(fd);
         if (alreadyGranted()) return YES;
     }
 
-    NSURL *canonicalURL = [NSURL fileURLWithPath:canonical isDirectory:expectDirectory];
+    NSURL *expectedURL = [NSURL fileURLWithPath:expected isDirectory:expectDirectory];
     NoLiveTargetPathPanelDelegate *delegate = [[NoLiveTargetPathPanelDelegate alloc] init];
-    delegate.allowedCanonicalPath = canonical;
+    delegate.allowedCanonicalPath = expected;
     delegate.expectDirectory = expectDirectory;
 
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -397,23 +479,45 @@ static BOOL request_scoped_access(NSString *expectedPath,
     panel.canChooseDirectories = expectDirectory;
     panel.allowsMultipleSelection = NO;
     panel.canCreateDirectories = NO;
-    panel.showsHiddenFiles = YES;
-    panel.directoryURL = [canonicalURL URLByDeletingLastPathComponent];
+    panel.showsHiddenFiles = NO;
+    // A file URL makes the open panel show the parent directory and select that file.
+    panel.directoryURL = expectDirectory ? [expectedURL URLByDeletingLastPathComponent] : expectedURL;
     panel.title = title;
     panel.message = message;
     panel.prompt = @"Allow Access";
 
     [NSApp activateIgnoringOtherApps:YES];
     NSModalResponse response = [panel runModal];
+    nolive_debug_paths("panel result", panel.URL.path, expected);
     if (response != NSModalResponseOK || !panel.URL.isFileURL) {
         return alreadyGranted();
     }
-    if (!bookmark_target_is_allowed(panel.URL.path, canonical, expectDirectory)) return NO;
+    if (!bookmark_target_is_allowed(panel.URL.path, expectedPath, expectDirectory)) {
+        nolive_reject_selection(expected, panel.URL.path, "path mismatch");
+        return NO;
+    }
 
-    save_bookmark_for_url(panel.URL, defaultsKey, canonical, expectDirectory);
     [panel.URL startAccessingSecurityScopedResource];
+    if (url_is_symlink(panel.URL)) {
+        nolive_reject_selection(expected, panel.URL.path, "symlink");
+        [panel.URL stopAccessingSecurityScopedResource];
+        return NO;
+    }
+    struct stat pickedStat;
+    if (lstat(panel.URL.path.fileSystemRepresentation, &pickedStat) == 0) {
+        BOOL kindOK = expectDirectory ? S_ISDIR(pickedStat.st_mode) : S_ISREG(pickedStat.st_mode);
+        if (!kindOK) {
+            nolive_reject_selection(expected, panel.URL.path, "wrong file type");
+            [panel.URL stopAccessingSecurityScopedResource];
+            return NO;
+        }
+    }
+    save_bookmark_for_url(panel.URL, defaultsKey, expectedPath, expectDirectory);
     BOOL granted = alreadyGranted();
     [panel.URL stopAccessingSecurityScopedResource];
+    if (!granted) {
+        nolive_reject_selection(expected, panel.URL.path, "access still not granted");
+    }
     return granted;
 }
 
