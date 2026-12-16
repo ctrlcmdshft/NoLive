@@ -188,20 +188,20 @@ static NSString *realpath_utf8(NSString *path) {
 static NSString *compose_path_without_leaf_stat(NSString *path) {
     if (path.length == 0 || [path isEqualToString:@"/"]) return nil;
     NSString *suffix = path.lastPathComponent;
-    NSString *cursor = path.stringByDeletingLastPathComponent;
-    if (suffix.length == 0 || [suffix isEqualToString:@"/"] || cursor.length == 0) return nil;
-    while (cursor.length > 0) {
-        NSString *resolved = realpath_utf8(cursor);
+    NSString *ancestor = path.stringByDeletingLastPathComponent;
+    if (suffix.length == 0 || [suffix isEqualToString:@"/"] || ancestor.length == 0) return nil;
+    while (ancestor.length > 0) {
+        NSString *resolved = realpath_utf8(ancestor);
         if (resolved.length > 0) {
             return [resolved stringByAppendingPathComponent:suffix];
         }
-        if ([cursor isEqualToString:@"/"] || cursor.length <= 1) break;
-        NSString *next = cursor.lastPathComponent;
+        if ([ancestor isEqualToString:@"/"] || ancestor.length <= 1) break;
+        NSString *next = ancestor.lastPathComponent;
         if (next.length == 0 || [next isEqualToString:@"/"]) break;
         suffix = [next stringByAppendingPathComponent:suffix];
-        NSString *parent = cursor.stringByDeletingLastPathComponent;
-        if (parent.length == 0 || [parent isEqualToString:cursor]) break;
-        cursor = parent;
+        NSString *parent = ancestor.stringByDeletingLastPathComponent;
+        if (parent.length == 0 || [parent isEqualToString:ancestor]) break;
+        ancestor = parent;
     }
     return nil;
 }
