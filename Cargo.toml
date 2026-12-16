@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Hide macOS 27.3+ Live Activities and fallback menu bar indicator natively in Rust + Objective-C++"
 license = "GPL-3.0-only"
-repository = "https://github.com/syscl/NoLive"
+repository = "https://github.com/ctrlcmdshft/NoLive"
 
 [[bin]]
 name = "nolive"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]

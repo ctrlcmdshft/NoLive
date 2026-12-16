@@ -11,7 +11,7 @@
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>io.nolive.app</string>
+    <string>com.ctrlcmdshft.NoLive</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -31,6 +31,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppDataUsageDescription</key>
-    <string>NoLive accesses Control Center's menu bar preferences to hide the Protection Override fallback icon without requiring Full Disk Access.</string>
+    <string>NoLive updates the Live Activity opt-out list and the Control Center menu bar allowlist. It does not need Full Disk Access.</string>
 </dict>
 </plist>

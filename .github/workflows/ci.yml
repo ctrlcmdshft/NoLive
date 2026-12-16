@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Parse shell scripts & run ShellCheck
         run: |
@@ -29,15 +31,18 @@ jobs:
 
       - name: Validate Info.plist XML
         run: |
-          python3 -c 'import pathlib, plistlib; d = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); assert d["CFBundleIdentifier"] == "io.nolive.app"; assert d["LSMinimumSystemVersion"] == "27.3"'
+          python3 -c 'import pathlib, plistlib; d = plistlib.loads(pathlib.Path("Info.plist").read_bytes()); assert d["CFBundleIdentifier"] == "com.ctrlcmdshft.NoLive"; assert d["LSMinimumSystemVersion"] == "27.3"; assert "io.nolive" not in pathlib.Path("Info.plist").read_text()'
 
-      - name: Install Rust toolchain (fmt + metadata)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (fmt + tests)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
 
       - name: Verify Cargo.toml & Cargo.lock
         run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Run host tests
+        run: cargo test --locked
 
       - name: Check formatting (advisory)
         continue-on-error: true
@@ -51,7 +56,9 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate plist & scripts under stock macOS /bin/bash (3.2)
         run: |
@@ -61,12 +68,12 @@ jobs:
           /bin/bash -n scripts/install-macos.sh
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Type-check Rust + ObjC++ (-D warnings)
         env:
@@ -83,17 +90,17 @@ jobs:
         run: |
           cargo build --locked --release
           plist="$(/usr/bin/otool -P target/release/nolive)"
-          /usr/bin/grep -q "io.nolive.app" <<< "$plist"
-          /usr/bin/grep -q "LSUIElement" <<< "$plist"
-          /usr/bin/grep -q "CFBundleIconFile" <<< "$plist"
+          /usr/bin/grep -F -q "com.ctrlcmdshft.NoLive" <<< "$plist"
+          /usr/bin/grep -F -q "LSUIElement" <<< "$plist"
+          /usr/bin/grep -F -q "CFBundleIconFile" <<< "$plist"
 
       - name: CLI & installer smoke tests
         run: |
           ./target/release/nolive --version
-          ./target/release/nolive --help | /usr/bin/grep -q "USAGE:"
+          ./target/release/nolive --help | /usr/bin/grep -F -q "USAGE:"
           json="$(./target/release/nolive status --json)"
           echo "$json"
-          /usr/bin/python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["bundle_id"] == "io.nolive.app"' "$json"
+          /usr/bin/python3 -c 'import json, sys; d = json.loads(sys.argv[1]); assert d["bundle_id"] == "com.ctrlcmdshft.NoLive"' "$json"
 
           if /bin/bash scripts/install-macos.sh help >/dev/null 2>&1; then
             echo "error: expected help to exit 2" >&2

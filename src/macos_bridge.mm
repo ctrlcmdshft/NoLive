@@ -8,12 +8,17 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <libproc.h>
+#include <limits.h>
 #include <notify.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 extern "C" int sandbox_check(pid_t pid, const char *operation, int type, ...);
 
@@ -149,23 +154,96 @@ static CFStringRef const kTrackedApplicationsKey = CFSTR("trackedApplications");
 static CFStringRef const kAXVisualSupportBundleID = CFSTR("com.apple.accessibility.AXVisualSupportAgent");
 static CFStringRef const kStatusItemVisibleCCKey = CFSTR("NSStatusItem VisibleCC Item-0");
 
+static NSString *canonical_existing_path(NSString *path) {
+    if (path.length == 0) return nil;
+    char resolved[PATH_MAX];
+    if (realpath(path.fileSystemRepresentation, resolved) == nullptr) return nil;
+    NSString *out = [NSString stringWithUTF8String:resolved];
+    return out.length > 0 ? out : nil;
+}
+
+static BOOL paths_are_exact_target(NSString *candidate, NSString *expected, BOOL expectDirectory) {
+    NSString *left = canonical_existing_path(candidate);
+    NSString *right = canonical_existing_path(expected);
+    if (left.length == 0 || right.length == 0 || ![left isEqualToString:right]) return NO;
+    struct stat st;
+    if (stat(right.fileSystemRepresentation, &st) != 0) return NO;
+    if (expectDirectory) return S_ISDIR(st.st_mode) ? YES : NO;
+    return S_ISREG(st.st_mode) ? YES : NO;
+}
+
+static BOOL canonical_is_under_home(NSString *canonical) {
+    NSString *home = canonical_existing_path(NSHomeDirectory());
+    if (home.length == 0 || canonical.length == 0) return NO;
+    return [canonical hasPrefix:[home stringByAppendingString:@"/"]];
+}
+
+static BOOL canonical_has_required_suffix(NSString *canonical, BOOL expectDirectory) {
+    if (expectDirectory) {
+        return [canonical hasSuffix:
+            @"/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"];
+    }
+    return [canonical hasSuffix:@"/Library/Preferences/com.apple.universalaccess.plist"];
+}
+
+static BOOL bookmark_target_is_allowed(NSString *candidate, NSString *expected, BOOL expectDirectory) {
+    if (!paths_are_exact_target(candidate, expected, expectDirectory)) return NO;
+    NSString *canonical = canonical_existing_path(expected);
+    if (!canonical_is_under_home(canonical)) return NO;
+    return canonical_has_required_suffix(canonical, expectDirectory);
+}
+
 @interface NoLiveTargetPathPanelDelegate : NSObject <NSOpenSavePanelDelegate>
-@property (nonatomic, copy) NSString *allowedPath;
+@property (nonatomic, copy) NSString *allowedCanonicalPath;
+@property (nonatomic, assign) BOOL expectDirectory;
 @end
 
 @implementation NoLiveTargetPathPanelDelegate
 - (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
     (void)sender;
-    if (!url || !self.allowedPath) return NO;
-    return [url.URLByStandardizingPath.path isEqualToString:self.allowedPath];
+    if (!url.isFileURL || self.allowedCanonicalPath.length == 0) return NO;
+    NSString *candidate = canonical_existing_path(url.path);
+    if (candidate.length == 0) return NO;
+    if ([candidate isEqualToString:self.allowedCanonicalPath]) return YES;
+    return [self.allowedCanonicalPath hasPrefix:[candidate stringByAppendingString:@"/"]];
+}
+
+- (BOOL)panel:(id)sender validateURL:(NSURL *)url error:(NSError **)outError {
+    (void)sender;
+    if (url.isFileURL &&
+        bookmark_target_is_allowed(url.path, self.allowedCanonicalPath, self.expectDirectory)) {
+        return YES;
+    }
+    if (outError) {
+        *outError = [NSError errorWithDomain:NSCocoaErrorDomain
+                                         code:NSFileReadNoPermissionError
+                                     userInfo:@{
+            NSLocalizedDescriptionKey: @"Choose the exact preferences item requested."
+        }];
+    }
+    return NO;
 }
 @end
 
-static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey) {
+static void remove_bookmark_for_key(NSString *defaultsKey) {
+    if (defaultsKey.length == 0) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey:defaultsKey];
+    [defaults synchronize];
+}
+
+static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey,
+                                               NSString *expectedPath,
+                                               BOOL expectDirectory) {
+    NSString *expected = canonical_existing_path(expectedPath);
+    if (expected.length == 0 || !bookmark_target_is_allowed(expected, expected, expectDirectory)) {
+        return nil;
+    }
+
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults synchronize];
     NSData *bookmarkData = [defaults dataForKey:defaultsKey];
-    if (!bookmarkData) return nil;
+    if (![bookmarkData isKindOfClass:[NSData class]] || bookmarkData.length == 0) return nil;
 
     BOOL isStale = NO;
     NSError *err = nil;
@@ -181,7 +259,10 @@ static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey) {
                             bookmarkDataIsStale:&isStale
                                           error:&err];
     }
-    if (!url) return nil;
+    if (!url.isFileURL || !bookmark_target_is_allowed(url.path, expected, expectDirectory)) {
+        remove_bookmark_for_key(defaultsKey);
+        return nil;
+    }
 
     [url startAccessingSecurityScopedResource];
     if (isStale) {
@@ -195,7 +276,7 @@ static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey) {
                                        relativeToURL:nil
                                                error:nil];
         }
-        if (refreshed) {
+        if ([refreshed isKindOfClass:[NSData class]] && refreshed.length > 0) {
             [defaults setObject:refreshed forKey:defaultsKey];
             [defaults synchronize];
         }
@@ -203,8 +284,13 @@ static NSURL *activate_stored_bookmark_for_key(NSString *defaultsKey) {
     return url;
 }
 
-static void save_bookmark_for_url(NSURL *url, NSString *defaultsKey) {
-    if (!url) return;
+static void save_bookmark_for_url(NSURL *url,
+                                  NSString *defaultsKey,
+                                  NSString *expectedPath,
+                                  BOOL expectDirectory) {
+    if (!url.isFileURL || !bookmark_target_is_allowed(url.path, expectedPath, expectDirectory)) {
+        return;
+    }
     NSData *bookmark = [url bookmarkDataWithOptions:NSURLBookmarkCreationWithSecurityScope
                      includingResourceValuesForKeys:nil
                                       relativeToURL:nil
@@ -215,11 +301,10 @@ static void save_bookmark_for_url(NSURL *url, NSString *defaultsKey) {
                                   relativeToURL:nil
                                           error:nil];
     }
-    if (bookmark) {
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setObject:bookmark forKey:defaultsKey];
-        [defaults synchronize];
-    }
+    if (![bookmark isKindOfClass:[NSData class]] || bookmark.length == 0) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:bookmark forKey:defaultsKey];
+    [defaults synchronize];
 }
 
 static NSString *universalaccess_plist_path() {
@@ -227,69 +312,11 @@ static NSString *universalaccess_plist_path() {
         stringByAppendingPathComponent:@"Library/Preferences/com.apple.universalaccess.plist"];
 }
 
-static NSURL * _Nullable activate_stored_universalaccess_bookmark() {
-    return activate_stored_bookmark_for_key(kUniversalAccessBookmarkDefaultsKey);
-}
-
 static BOOL universalaccess_writable_silent() {
     NSString *plistPath = universalaccess_plist_path();
     pid_t pid = getpid();
     int flags = kSandboxFilterPath | kSandboxCheckNoReport;
     return sandbox_check(pid, "file-write-data", flags, plistPath.fileSystemRepresentation) == 0;
-}
-
-static BOOL request_universalaccess_write_via_ui() {
-    NSURL *scoped = activate_stored_universalaccess_bookmark();
-    if (universalaccess_writable_silent()) {
-        if (scoped) [scoped stopAccessingSecurityScopedResource];
-        return YES;
-    }
-    if (scoped) [scoped stopAccessingSecurityScopedResource];
-
-    NSString *plistPath = universalaccess_plist_path();
-    [NSApp activateIgnoringOtherApps:YES];
-    int fd = open(plistPath.fileSystemRepresentation, O_RDWR);
-    if (fd >= 0) {
-        close(fd);
-        if (universalaccess_writable_silent()) {
-            return YES;
-        }
-    }
-
-    NSURL *plistURL = [NSURL fileURLWithPath:plistPath isDirectory:NO].URLByStandardizingPath;
-    NSURL *prefsDir = [plistURL URLByDeletingLastPathComponent];
-
-    NoLiveTargetPathPanelDelegate *delegate = [[NoLiveTargetPathPanelDelegate alloc] init];
-    delegate.allowedPath = plistURL.path;
-
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.delegate = delegate;
-    panel.canChooseFiles = YES;
-    panel.canChooseDirectories = NO;
-    panel.allowsMultipleSelection = NO;
-    panel.canCreateDirectories = NO;
-    panel.showsHiddenFiles = YES;
-    panel.directoryURL = prefsDir;
-    panel.title = @"Allow Hiding Protection Override Live Activities";
-    panel.message = @"Select “com.apple.universalaccess.plist” (type its name to jump straight to it) so NoLive can opt apps out of Live Activities without Full Disk Access.";
-    panel.prompt = @"Allow Access";
-
-    [NSApp activateIgnoringOtherApps:YES];
-    NSModalResponse response = [panel runModal];
-    if (response != NSModalResponseOK || !panel.URL) {
-        return universalaccess_writable_silent();
-    }
-
-    NSURL *picked = panel.URL.URLByStandardizingPath;
-    if (![picked.path isEqualToString:plistURL.path]) {
-        return universalaccess_writable_silent();
-    }
-
-    save_bookmark_for_url(picked, kUniversalAccessBookmarkDefaultsKey);
-    [picked startAccessingSecurityScopedResource];
-    BOOL granted = universalaccess_writable_silent();
-    [picked stopAccessingSecurityScopedResource];
-    return granted;
 }
 
 static NSURL *controlcenter_prefs_dir_url() {
@@ -310,8 +337,14 @@ static NSString *controlcenter_plist_path() {
         stringByAppendingPathComponent:@"group.com.apple.controlcenter.plist"];
 }
 
+static NSURL * _Nullable activate_stored_universalaccess_bookmark() {
+    return activate_stored_bookmark_for_key(
+        kUniversalAccessBookmarkDefaultsKey, universalaccess_plist_path(), NO);
+}
+
 static NSURL * _Nullable activate_stored_controlcenter_bookmark() {
-    return activate_stored_bookmark_for_key(kControlCenterBookmarkDefaultsKey);
+    return activate_stored_bookmark_for_key(
+        kControlCenterBookmarkDefaultsKey, controlcenter_prefs_dir_url().path, YES);
 }
 
 /// Checks R+W access silently via kernel sandbox_check (zero TCC prompts, zero log noise).
@@ -329,58 +362,79 @@ static BOOL controlcenter_access_granted_silent() {
            sandbox_check(pid, "file-write-data", flags, checkPath) == 0;
 }
 
-static BOOL request_controlcenter_access_via_ui() {
-    NSURL *scoped = activate_stored_controlcenter_bookmark();
-    if (controlcenter_access_granted_silent()) {
+static BOOL request_scoped_access(NSString *expectedPath,
+                                  BOOL expectDirectory,
+                                  NSString *defaultsKey,
+                                  BOOL (^alreadyGranted)(void),
+                                  NSString *title,
+                                  NSString *message) {
+    NSURL *scoped = activate_stored_bookmark_for_key(defaultsKey, expectedPath, expectDirectory);
+    if (alreadyGranted()) {
         if (scoped) [scoped stopAccessingSecurityScopedResource];
         return YES;
     }
     if (scoped) [scoped stopAccessingSecurityScopedResource];
 
-    // 1. Trigger macOS's native 1-click App Data prompt (`kTCCServiceSystemPolicyAppData`)
-    //    by opening the Control Center preferences file directly (no Full Disk Access required).
-    NSString *plistPath = controlcenter_plist_path();
-    NSString *dirPath = controlcenter_prefs_dir_url().path;
-    struct stat st;
-    const char *probePath = (stat(plistPath.fileSystemRepresentation, &st) == 0)
-        ? plistPath.fileSystemRepresentation
-        : dirPath.fileSystemRepresentation;
+    NSString *canonical = canonical_existing_path(expectedPath);
+    if (!bookmark_target_is_allowed(canonical, canonical, expectDirectory)) return NO;
 
+    int flags = O_CLOEXEC | O_NOFOLLOW | (expectDirectory ? (O_RDONLY | O_DIRECTORY) : O_RDWR);
     [NSApp activateIgnoringOtherApps:YES];
-    int fd = open(probePath, O_RDONLY);
+    int fd = open(canonical.fileSystemRepresentation, flags);
     if (fd >= 0) {
         close(fd);
-        if (controlcenter_access_granted_silent()) {
-            return YES;
-        }
+        if (alreadyGranted()) return YES;
     }
 
-    // 2. Fallback: offer single-folder NSOpenPanel if App Data prompt was previously denied.
-    NSURL *targetDir = controlcenter_prefs_dir_url();
+    NSURL *canonicalURL = [NSURL fileURLWithPath:canonical isDirectory:expectDirectory];
+    NoLiveTargetPathPanelDelegate *delegate = [[NoLiveTargetPathPanelDelegate alloc] init];
+    delegate.allowedCanonicalPath = canonical;
+    delegate.expectDirectory = expectDirectory;
+
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.canChooseFiles = NO;
-    panel.canChooseDirectories = YES;
+    panel.delegate = delegate;
+    panel.canChooseFiles = !expectDirectory;
+    panel.canChooseDirectories = expectDirectory;
     panel.allowsMultipleSelection = NO;
     panel.canCreateDirectories = NO;
     panel.showsHiddenFiles = YES;
-    panel.directoryURL = [targetDir URLByDeletingLastPathComponent];
-    panel.title = @"Allow Access to Control Center Preferences";
-    panel.message = @"Select the “Preferences” folder inside group.com.apple.controlcenter so NoLive can update the Menu Bar allowlist without Full Disk Access.";
+    panel.directoryURL = [canonicalURL URLByDeletingLastPathComponent];
+    panel.title = title;
+    panel.message = message;
     panel.prompt = @"Allow Access";
 
     [NSApp activateIgnoringOtherApps:YES];
     NSModalResponse response = [panel runModal];
-    if (response != NSModalResponseOK || !panel.URL) {
-        return controlcenter_access_granted_silent();
+    if (response != NSModalResponseOK || !panel.URL.isFileURL) {
+        return alreadyGranted();
     }
+    if (!bookmark_target_is_allowed(panel.URL.path, canonical, expectDirectory)) return NO;
 
-    NSURL *picked = panel.URL.URLByStandardizingPath;
-    save_bookmark_for_url(picked, kControlCenterBookmarkDefaultsKey);
-
-    [picked startAccessingSecurityScopedResource];
-    BOOL granted = controlcenter_access_granted_silent();
-    [picked stopAccessingSecurityScopedResource];
+    save_bookmark_for_url(panel.URL, defaultsKey, canonical, expectDirectory);
+    [panel.URL startAccessingSecurityScopedResource];
+    BOOL granted = alreadyGranted();
+    [panel.URL stopAccessingSecurityScopedResource];
     return granted;
+}
+
+static BOOL request_universalaccess_write_via_ui() {
+    return request_scoped_access(
+        universalaccess_plist_path(),
+        NO,
+        kUniversalAccessBookmarkDefaultsKey,
+        ^BOOL { return universalaccess_writable_silent(); },
+        @"Allow Hiding Protection Override Live Activities",
+        @"Select “com.apple.universalaccess.plist” so NoLive can opt apps out of Live Activities without Full Disk Access.");
+}
+
+static BOOL request_controlcenter_access_via_ui() {
+    return request_scoped_access(
+        controlcenter_prefs_dir_url().path,
+        YES,
+        kControlCenterBookmarkDefaultsKey,
+        ^BOOL { return controlcenter_access_granted_silent(); },
+        @"Allow Access to Control Center Preferences",
+        @"Select the “Preferences” folder inside group.com.apple.controlcenter so NoLive can update the menu bar allowlist without Full Disk Access.");
 }
 
 static NSString * _Nullable tracked_app_bundle_id_from_key(id keyObj) {
@@ -633,13 +687,54 @@ static BOOL is_ax_visual_support_icon_visible() {
     return visible;
 }
 
-static void restart_menubar_agent_async() {
-    NSTask *task = [[NSTask alloc] init];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/killall"];
-    task.arguments = @[@"MenuBarAgent"];
-    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    [task launchAndReturnError:nil];
+static BOOL menubar_agent_resolved_path_ok(const char *resolved) {
+    if (!resolved || resolved[0] != '/') return NO;
+    const char *prefix = "/System/Library/CoreServices/";
+    const char *suffix = ".app/Contents/MacOS/MenuBarAgent";
+    size_t len = strlen(resolved);
+    size_t prefix_len = strlen(prefix);
+    size_t suffix_len = strlen(suffix);
+    if (len <= prefix_len + suffix_len) return NO;
+    if (strncmp(resolved, prefix, prefix_len) != 0) return NO;
+    if (strcmp(resolved + (len - suffix_len), suffix) != 0) return NO;
+    const char *mid = resolved + prefix_len;
+    size_t mid_len = len - prefix_len - suffix_len;
+    if (mid_len == 0 || memchr(mid, '/', mid_len) != nullptr) return NO;
+    return YES;
+}
+
+static BOOL is_system_menubar_agent_path(const char *exe_path) {
+    if (!exe_path) return NO;
+    char resolved[PATH_MAX];
+    if (realpath(exe_path, resolved) == nullptr) return NO;
+    return menubar_agent_resolved_path_ok(resolved);
+}
+
+// SIGTERM the system MenuBarAgent only. The executable path has to be
+// /System/Library/CoreServices/<Name>.app/Contents/MacOS/MenuBarAgent.
+static BOOL restart_system_menubar_agent(void) {
+    int needed = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
+    if (needed <= 0 || needed > 4 * 1024 * 1024) return NO;
+    size_t slots = static_cast<size_t>(needed) / sizeof(pid_t) + 16;
+    std::vector<pid_t> pids(slots);
+    int filled = proc_listpids(
+        PROC_ALL_PIDS,
+        0,
+        pids.data(),
+        static_cast<int>(pids.size() * sizeof(pid_t)));
+    if (filled <= 0) return NO;
+    int count = filled / static_cast<int>(sizeof(pid_t));
+    if (count > static_cast<int>(pids.size())) count = static_cast<int>(pids.size());
+    BOOL signaled = NO;
+    for (int i = 0; i < count; ++i) {
+        pid_t pid = pids[static_cast<size_t>(i)];
+        if (pid <= 0) continue;
+        char exe[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(pid, exe, sizeof(exe)) <= 0) continue;
+        if (!is_system_menubar_agent_path(exe)) continue;
+        if (kill(pid, SIGTERM) == 0) signaled = YES;
+    }
+    return signaled;
 }
 
 // ---------------------------------------------------------------------------
@@ -1100,7 +1195,7 @@ struct NoLiveDaemonConfig {
     }
 
     // Trigger live `isAllowed: true -> false` transition when requested or when AX sees
-    // the fallback icon on screen, so MenuBarAgent unregisters the scene without killall.
+    // the fallback icon on screen, so MenuBarAgent unregisters the scene.
     BOOL axIconVisible = is_ax_visual_support_icon_visible();
     BOOL shouldFlip = axIconVisible || allowLiveFlip;
     if (!shouldFlip) {
@@ -1178,8 +1273,8 @@ struct NoLiveDaemonConfig {
                 if (nowT - inner.lastAllowlistRestartTime >= backoff) {
                     inner.lastAllowlistRestartTime = nowT;
                     inner.allowlistRestartEscalations += 1;
-                    [inner logInfo:@"icon still visible after live flip; restarting MenuBarAgent to apply allowlist"];
-                    restart_menubar_agent_async();
+                    [inner logInfo:@"icon still visible after live flip; signaling system MenuBarAgent"];
+                    restart_system_menubar_agent();
                 }
             });
         }
@@ -1228,6 +1323,85 @@ struct NoLiveDaemonConfig {
 // ---------------------------------------------------------------------------
 // C ABI Exports for Rust
 // ---------------------------------------------------------------------------
+
+static CFStringRef const kLegacyDefaultsDomain = CFSTR("io.nolive.app");
+
+static void delete_legacy_preference_key(NSString *key) {
+    if (key.length == 0) return;
+    CFPreferencesSetValue((__bridge CFStringRef)key,
+                          nullptr,
+                          kLegacyDefaultsDomain,
+                          kCFPreferencesCurrentUser,
+                          kCFPreferencesAnyHost);
+}
+
+static void migrate_legacy_preference_keys(void) {
+    NSArray<NSString *> *keys = @[
+        kUniversalAccessBookmarkDefaultsKey,
+        kControlCenterBookmarkDefaultsKey
+    ];
+    NSUserDefaults *current = [NSUserDefaults standardUserDefaults];
+    [current synchronize];
+    CFPreferencesSynchronize(kLegacyDefaultsDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    for (NSString *key in keys) {
+        id existing = [current objectForKey:key];
+        if (![existing isKindOfClass:[NSData class]]) {
+            CFPropertyListRef value = CFPreferencesCopyValue((__bridge CFStringRef)key,
+                                                             kLegacyDefaultsDomain,
+                                                             kCFPreferencesCurrentUser,
+                                                             kCFPreferencesAnyHost);
+            if (value) {
+                if (CFGetTypeID(value) == CFDataGetTypeID()) {
+                    [current setObject:(__bridge NSData *)value forKey:key];
+                }
+                CFRelease(value);
+            }
+        }
+        delete_legacy_preference_key(key);
+    }
+    [current synchronize];
+    CFPreferencesSynchronize(kLegacyDefaultsDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+static void remove_saved_access_keys(void) {
+    NSUserDefaults *current = [NSUserDefaults standardUserDefaults];
+    [current removeObjectForKey:kUniversalAccessBookmarkDefaultsKey];
+    [current removeObjectForKey:kControlCenterBookmarkDefaultsKey];
+    [current synchronize];
+    delete_legacy_preference_key(kUniversalAccessBookmarkDefaultsKey);
+    delete_legacy_preference_key(kControlCenterBookmarkDefaultsKey);
+    CFPreferencesSynchronize(kLegacyDefaultsDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
+
+static int32_t restore_live_activity_clients(void) {
+    const auto &api = lib_accessibility_api();
+    if (!api.get_hidden || !api.set_hidden) return -1;
+    NSURL *scoped = activate_stored_universalaccess_bookmark();
+    if (!universalaccess_writable_silent()) {
+        if (scoped) [scoped stopAccessingSecurityScopedResource];
+        return -1;
+    }
+
+    NSMutableOrderedSet<NSString *> *ids = [NSMutableOrderedSet orderedSet];
+    NSDictionary<NSString *, NSString *> *clients = collect_detected_clients();
+    for (NSString *clientID in clients) {
+        if (clientID.length > 0) [ids addObject:clientID];
+    }
+    NSString *selfID = NSBundle.mainBundle.bundleIdentifier;
+    if (selfID.length > 0) [ids addObject:selfID];
+
+    int attempted = 0;
+    int succeeded = 0;
+    for (NSString *clientID in ids) {
+        CFStringRef cfID = (__bridge CFStringRef)clientID;
+        if (!api.get_hidden(cfID)) continue;
+        attempted += 1;
+        if (api.set_hidden(cfID, false)) succeeded += 1;
+    }
+    if (scoped) [scoped stopAccessingSecurityScopedResource];
+    if (attempted == 0) return 0;
+    return succeeded > 0 ? 1 : -1;
+}
 
 typedef void (*NoLiveClientCallback)(const char *client_id,
                                      const char *display_name,
@@ -1367,19 +1541,61 @@ bool nolive_allowlist_restore(const char *bundle_id) {
         NSData *existing = read_tracked_apps_pref_data();
         BOOL changed = NO;
         NSData *updated = tracked_apps_mutate_data(existing, @[bid], TrackedAppsOp::Remove, &changed);
-        BOOL ok = NO;
+        BOOL wrote = NO;
         if (updated && changed) {
-            ok = write_tracked_apps_pref_data(updated);
-            if ([bid isEqualToString:(__bridge NSString *)kAXVisualSupportBundleID]) {
+            wrote = write_tracked_apps_pref_data(updated);
+        }
+        BOOL clearedVisible = NO;
+        if ([bid isEqualToString:(__bridge NSString *)kAXVisualSupportBundleID]) {
+            CFPropertyListRef visible = CFPreferencesCopyValue(
+                kStatusItemVisibleCCKey,
+                kAXVisualSupportBundleID,
+                kCFPreferencesCurrentUser,
+                kCFPreferencesCurrentHost);
+            if (visible) {
+                CFRelease(visible);
                 set_ax_visual_support_visible_cc_pref(YES);
-            }
-            if (ok) {
-                restart_menubar_agent_async();
+                clearedVisible = YES;
             }
         }
+        if (wrote || clearedVisible) {
+            restart_system_menubar_agent();
+        }
         if (scoped) [scoped stopAccessingSecurityScopedResource];
-        return ok ? true : false;
+        return (wrote || clearedVisible) ? true : false;
     }
+}
+
+int32_t nolive_restore_live_activities(void) {
+    @autoreleasepool {
+        return restore_live_activity_clients();
+    }
+}
+
+void nolive_migrate_legacy_preferences(void) {
+    @autoreleasepool {
+        migrate_legacy_preference_keys();
+    }
+}
+
+void nolive_remove_saved_access(void) {
+    @autoreleasepool {
+        remove_saved_access_keys();
+    }
+}
+
+bool nolive_path_is_exact_target(const char *candidate, const char *expected, bool expect_directory) {
+    if (!candidate || !expected) return false;
+    @autoreleasepool {
+        NSString *left = [NSString stringWithUTF8String:candidate];
+        NSString *right = [NSString stringWithUTF8String:expected];
+        if (!left || !right) return false;
+        return paths_are_exact_target(left, right, expect_directory ? YES : NO) ? true : false;
+    }
+}
+
+bool nolive_menubar_agent_resolved_path_ok(const char *resolved) {
+    return menubar_agent_resolved_path_ok(resolved) ? true : false;
 }
 
 int32_t nolive_tracked_apps_mutate_for_test(const uint8_t *input,

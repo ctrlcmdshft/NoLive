@@ -2,12 +2,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const AGENT_LABEL: &str = "io.nolive.agent";
+pub use crate::install_path::BUNDLE_ID;
+
+pub const AGENT_LABEL: &str = BUNDLE_ID;
+
+const LEGACY_AGENT_LABELS: &[&str] = &["io.nolive.agent", "io.nolive.app"];
+const LEGACY_CACHE_NAME: &str = "io.nolive.app";
+const LEGACY_LOG_NAMES: &[&str] = &["io.nolive.agent.log", "io.nolive.app.log"];
+const LOG_NAME: &str = "NoLive.log";
 
 fn home_dir() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME environment variable is not set".to_owned())
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
+    let path = PathBuf::from(&home);
+    if !path.is_absolute() || path == Path::new("/") {
+        return Err("HOME must be an absolute path other than /".to_owned());
+    }
+    Ok(path)
 }
 
 pub fn plist_path() -> Result<PathBuf, String> {
@@ -17,11 +28,17 @@ pub fn plist_path() -> Result<PathBuf, String> {
 }
 
 pub fn log_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join("Library/Logs/NoLive.log"))
+    Ok(home_dir()?.join("Library/Logs").join(LOG_NAME))
 }
 
 pub fn cache_dir() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join("Library/Caches/io.nolive.app"))
+    Ok(home_dir()?.join("Library/Caches").join(BUNDLE_ID))
+}
+
+fn legacy_plist_path(label: &str) -> Result<PathBuf, String> {
+    Ok(home_dir()?
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist")))
 }
 
 pub fn is_installed() -> bool {
@@ -32,33 +49,31 @@ fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-fn service_target() -> String {
-    format!("gui/{}/{AGENT_LABEL}", current_uid())
+fn service_target(label: &str) -> String {
+    format!("gui/{}/{label}", current_uid())
 }
 
-pub fn is_loaded() -> bool {
-    let target = service_target();
+fn launchctl(args: &[&str]) -> bool {
     Command::new("/bin/launchctl")
-        .args(["print", &target])
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+pub fn is_loaded() -> bool {
+    let target = service_target(AGENT_LABEL);
+    launchctl(&["print", &target])
 }
 
 pub fn kickstart_if_loaded() -> bool {
     if !is_loaded() {
         return false;
     }
-    let target = service_target();
-    Command::new("/bin/launchctl")
-        .args(["kickstart", "-k", &target])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let target = service_target(AGENT_LABEL);
+    launchctl(&["kickstart", "-k", &target])
 }
 
 pub fn xml_escape(input: &str) -> String {
@@ -74,6 +89,19 @@ pub fn xml_escape(input: &str) -> String {
         }
     }
     out
+}
+
+fn path_is_safe_text(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    text.starts_with('/') && text.chars().all(|c| c >= ' ' && c != '\u{7f}')
+}
+
+pub(crate) fn executable_is_app_binary(path: &Path) -> bool {
+    path.is_absolute()
+        && path_is_safe_text(path)
+        && crate::install_path::app_bundle_containing(path).is_some()
 }
 
 pub fn render_plist(exec_path: &Path, daemon_args: &[String], log_file: &Path) -> String {
@@ -121,10 +149,120 @@ pub fn render_plist(exec_path: &Path, daemon_args: &[String], log_file: &Path) -
     )
 }
 
+fn remove_symlink_or_tree(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn remove_known_cache(path: &Path) -> Result<(), String> {
+    let home = home_dir()?;
+    let allowed = [
+        home.join("Library/Caches").join(BUNDLE_ID),
+        home.join("Library/Caches").join(LEGACY_CACHE_NAME),
+    ];
+    if !allowed.iter().any(|candidate| candidate == path) {
+        return Err(format!(
+            "refusing to remove unexpected cache path {}",
+            path.display()
+        ));
+    }
+    remove_symlink_or_tree(path);
+    Ok(())
+}
+
+fn remove_known_file(path: &Path, allowed: &[PathBuf]) -> Result<(), String> {
+    if !allowed.iter().any(|candidate| candidate == path) {
+        return Err(format!(
+            "refusing to remove unexpected path {}",
+            path.display()
+        ));
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_file() || meta.file_type().is_symlink() {
+        fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn migrate_support_files() -> Result<(), String> {
+    let home = home_dir()?;
+    let caches = home.join("Library/Caches");
+    let new_cache = caches.join(BUNDLE_ID);
+    let old_cache = caches.join(LEGACY_CACHE_NAME);
+    if fs::symlink_metadata(&old_cache)
+        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+        && !new_cache.exists()
+    {
+        let _ = fs::create_dir_all(&caches);
+        let _ = fs::rename(&old_cache, &new_cache);
+    }
+    if fs::symlink_metadata(&old_cache).is_ok() {
+        remove_known_cache(&old_cache)?;
+    }
+
+    let logs = home.join("Library/Logs");
+    let new_log = logs.join(LOG_NAME);
+    for name in LEGACY_LOG_NAMES {
+        let old_log = logs.join(name);
+        if fs::symlink_metadata(&old_log)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+            && !new_log.exists()
+        {
+            let _ = fs::rename(&old_log, &new_log);
+        }
+        if fs::symlink_metadata(&old_log).is_ok() {
+            remove_known_file(&old_log, &[logs.join(name)])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn retire_legacy_agents() -> Result<(), String> {
+    for label in LEGACY_AGENT_LABELS {
+        let target = service_target(label);
+        let _ = launchctl(&["disable", &target]);
+        let _ = launchctl(&["bootout", &target]);
+        let plist = legacy_plist_path(label)?;
+        if fs::symlink_metadata(&plist).is_ok() {
+            remove_symlink_or_tree(&plist);
+            if plist.exists() {
+                return Err(format!("failed to remove {}", plist.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn install(exec_path: &Path, daemon_args: &[String]) -> Result<PathBuf, String> {
+    if !executable_is_app_binary(exec_path) {
+        return Err("LaunchAgent executable must be NoLive.app/Contents/MacOS/nolive".to_owned());
+    }
+    let exec_text = exec_path
+        .to_str()
+        .ok_or_else(|| "executable path is not valid UTF-8".to_owned())?;
+    for arg in daemon_args {
+        if arg.chars().any(|c| c < ' ' || c == '\u{7f}') {
+            return Err("daemon arguments contain unsupported characters".to_owned());
+        }
+    }
+
+    retire_legacy_agents()?;
+    migrate_support_files()?;
+
     let plist = plist_path()?;
     let log = log_path()?;
-
     if let Some(parent) = plist.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -133,42 +271,33 @@ pub fn install(exec_path: &Path, daemon_args: &[String]) -> Result<PathBuf, Stri
         let _ = fs::create_dir_all(parent);
     }
 
-    let content = render_plist(exec_path, daemon_args, &log);
+    let log_text = log
+        .to_str()
+        .ok_or_else(|| "log path is not valid UTF-8".to_owned())?;
+    let content = render_plist(Path::new(exec_text), daemon_args, Path::new(log_text));
     let tmp = plist.with_extension("plist.tmp");
     fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &plist)
-        .map_err(|e| format!("failed to install {}: {e}", plist.display()))?;
+    fs::rename(&tmp, &plist).map_err(|e| format!("failed to install {}: {e}", plist.display()))?;
 
     let uid = current_uid();
     let domain = format!("gui/{uid}");
     let service = format!("{domain}/{AGENT_LABEL}");
 
-    // Ensure service is enabled (in case `nolive stop` previously disabled it)
-    // and stop any previous instance cleanly before bootstrapping the updated plist.
-    let _ = Command::new("/bin/launchctl")
-        .args(["enable", &service])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &service])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = launchctl(&["enable", &service]);
+    let _ = launchctl(&["bootout", &service]);
 
     let status = Command::new("/bin/launchctl")
-        .args(["bootstrap", &domain, &plist.to_string_lossy()])
+        .args(["bootstrap", &domain])
+        .arg(&plist)
+        .stdout(Stdio::null())
         .status()
         .map_err(|e| format!("failed to run launchctl bootstrap: {e}"))?;
-
     if !status.success() {
         return Err(format!(
             "launchctl bootstrap failed with status {status} (plist written to {})",
             plist.display()
         ));
     }
-
     Ok(plist)
 }
 
@@ -176,42 +305,46 @@ pub fn install(exec_path: &Path, daemon_args: &[String]) -> Result<PathBuf, Stri
 /// Returns `Ok(true)` if the daemon was running, `Ok(false)` if already stopped.
 pub fn stop() -> Result<bool, String> {
     let was_running = is_loaded();
-    let service = service_target();
-
-    let _ = Command::new("/bin/launchctl")
-        .args(["disable", &service])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &service])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-
+    let service = service_target(AGENT_LABEL);
+    let _ = launchctl(&["disable", &service]);
+    let _ = launchctl(&["bootout", &service]);
     Ok(was_running)
 }
 
 pub fn uninstall() -> Result<Option<PathBuf>, String> {
     let plist = plist_path()?;
-    let service = service_target();
+    let service = service_target(AGENT_LABEL);
+    let _ = launchctl(&["bootout", &service]);
+    let _ = launchctl(&["disable", &service]);
+    retire_legacy_agents()?;
 
-    let _ = Command::new("/bin/launchctl")
-        .args(["bootout", &service])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let home = home_dir()?;
+    remove_known_cache(&home.join("Library/Caches").join(BUNDLE_ID))?;
+    remove_known_cache(&home.join("Library/Caches").join(LEGACY_CACHE_NAME))?;
 
-    if let Ok(cache) = cache_dir()
-        && cache.exists()
-    {
-        let _ = fs::remove_dir_all(&cache);
+    let logs = home.join("Library/Logs");
+    let mut log_paths = vec![logs.join(LOG_NAME)];
+    for name in LEGACY_LOG_NAMES {
+        log_paths.push(logs.join(name));
+    }
+    for path in &log_paths {
+        remove_known_file(path, &log_paths)?;
     }
 
-    if plist.exists() {
-        fs::remove_file(&plist)
-            .map_err(|e| format!("failed to remove {}: {e}", plist.display()))?;
+    let preferences = home.join("Library/Preferences");
+    let pref_paths = [
+        preferences.join(format!("{BUNDLE_ID}.plist")),
+        preferences.join("io.nolive.app.plist"),
+    ];
+    for path in &pref_paths {
+        remove_known_file(path, &pref_paths)?;
+    }
+
+    if fs::symlink_metadata(&plist).is_ok() {
+        remove_symlink_or_tree(&plist);
+        if plist.exists() {
+            return Err(format!("failed to remove {}", plist.display()));
+        }
         Ok(Some(plist))
     } else {
         Ok(None)
@@ -237,11 +370,23 @@ mod tests {
             &["--exclude".to_owned(), "com.example.foo".to_owned()],
             Path::new("/Users/test/Library/Logs/NoLive.log"),
         );
-        assert!(plist.contains("<string>io.nolive.agent</string>"));
+        assert!(plist.contains("<string>com.ctrlcmdshft.NoLive</string>"));
+        assert!(!plist.contains("io.nolive"));
         assert!(plist.contains("<string>/Applications/NoLive.app/Contents/MacOS/nolive</string>"));
         assert!(plist.contains("<string>daemon</string>"));
         assert!(plist.contains("<string>--exclude</string>"));
         assert!(plist.contains("<string>com.example.foo</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>"));
+    }
+
+    #[test]
+    fn accepts_only_the_app_executable() {
+        assert!(executable_is_app_binary(Path::new(
+            "/Applications/NoLive.app/Contents/MacOS/nolive"
+        )));
+        assert!(!executable_is_app_binary(Path::new("/tmp/nolive")));
+        assert!(!executable_is_app_binary(Path::new(
+            "NoLive.app/Contents/MacOS/nolive"
+        )));
     }
 }

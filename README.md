@@ -6,6 +6,8 @@
 
 **Hide macOS 27.3+ Protection Override Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C++.**
 
+This is [ctrlcmdshft/NoLive](https://github.com/ctrlcmdshft/NoLive), a fork of [syscl/NoLive](https://github.com/syscl/NoLive) for building on your own Mac. Upstream copyright is unchanged; see [NOTICE](NOTICE). The license is GPL-3.0-only ([LICENSE](LICENSE)).
+
 Self-contained, rootless, no Full Disk Access, no SIP changes, no screen-capture overlays.
 
 <p align="center">
@@ -17,7 +19,7 @@ Self-contained, rootless, no Full Disk Access, no SIP changes, no screen-capture
 - **Minimal intrusion, native everything:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI—keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
 - **No Full Disk Access & no Accessibility:** `nolive grant` uses scoped single-file/folder access (`com.apple.universalaccess.plist` + Control Center preferences)—no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
 - **Tiny & event-driven:** Single ~420 KB Rust + Objective-C++ binary (zero Xcode); reacts via Darwin notifications and `VNODE` watchers with zero polling subprocesses.
-- **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `nolive uninstall`.
+- **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `scripts/install-macos.sh uninstall`.
 
 <p align="center">
   <img src="assets/now_playing.png" alt="Native macOS 27 Now Playing Live Activity popover with Protection Override icon hidden" width="420">
@@ -29,27 +31,64 @@ Self-contained, rootless, no Full Disk Access, no SIP changes, no screen-capture
 
 ## Install
 
+Build and install from a clone. This does not download a NoLive binary.
+
 ```bash
-curl -fsSL https://github.com/syscl/NoLive/releases/latest/download/install.sh | sh
+git clone https://github.com/ctrlcmdshft/NoLive.git && cd NoLive && bash scripts/install-macos.sh
+```
+
+Then grant the two preference scopes and approve only the item the panel names:
+
+```bash
 nolive grant
 ```
 
-1. The installer places `/Applications/NoLive.app`, links the `nolive` CLI, and starts a background LaunchAgent so your menu bar stays clean across reboots.
-2. `nolive grant` requests scoped access to `com.apple.universalaccess.plist` (to opt apps out of Live Activities) and Control Center's preferences (to hide the fallback icon)—**no Full Disk Access** required—and immediately applies both.
+The script compiles with `cargo build --locked --release` and the Objective-C++ bridge, signs `NoLive.app`, installs it to `/Applications` (or `~/Applications` if `/Applications` is not writable), links the `nolive` command, and loads a per-user LaunchAgent.
 
-<details>
-<summary>Build from source</summary>
+Requires:
+
+- Apple Silicon Mac, macOS 27.3 or later
+- Xcode Command Line Tools (`xcode-select --install`)
+- Rust (`https://rustup.rs`)
+
+No Xcode, sudo, Full Disk Access, or SIP change is required. The locked build fetches the crate sources named in `Cargo.lock` from crates.io. It does not download a prebuilt NoLive.
+
+### Signing
+
+The installer signs with the hardened runtime and does not add entitlements.
+
+- If `NOLIVE_CODESIGN_SHA1` is a 40-character SHA-1, that identity is used. `security find-identity -v -p codesigning` prints the SHA-1.
+- Otherwise the first certificate whose name starts with `Apple Development` is used.
+- If neither is available, the app is ad-hoc signed and the script prints a warning. Gatekeeper treats that signature as a different app after every rebuild.
+
+---
+
+## Uninstall
+
+From the clone:
 
 ```bash
-git clone https://github.com/syscl/NoLive.git
-cd NoLive
-bash scripts/install-macos.sh install
-nolive grant
+bash scripts/install-macos.sh uninstall
 ```
 
-Requires Rust (`cargo`) and Apple Command Line Tools (`xcode-select --install`)—no Xcode needed.
+Uninstall restores Live Activity visibility and the Control Center menu bar entry first, then removes the LaunchAgent (`com.ctrlcmdshft.NoLive` and a previous `io.nolive.agent`), `/Applications/NoLive.app`, the `nolive` link, saved access bookmarks, and this app's log and cache files.
 
-</details>
+`nolive uninstall` does the restore and LaunchAgent removal. The shell script also deletes the app bundle.
+
+---
+
+## Permissions
+
+`nolive grant` asks for two scopes and nothing else:
+
+| Access | Path | What is written |
+| --- | --- | --- |
+| Live Activity opt-out | `~/Library/Preferences/com.apple.universalaccess.plist` | the hidden-clients list, through the system Live Activity API |
+| Control Center menu bar | `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences` | the `trackedApplications` allowlist entry |
+
+The panels accept only those exact paths after symlink resolution. A saved bookmark is checked again every time it is loaded, and dropped if it points anywhere else. NoLive does not need Full Disk Access, Accessibility, or Protection Override permission.
+
+Reinstalling moves bookmarks, logs, and cache off the old `io.nolive.app` / `io.nolive.agent` names and stops that LaunchAgent so both copies are not running. A bookmark created for the old bundle id may not transfer; run `nolive grant` again if status says access is not granted.
 
 ---
 
@@ -60,15 +99,9 @@ nolive install                # Install and start the background LaunchAgent
 nolive grant                  # Grant App Data access (no Full Disk Access) and apply immediately
 nolive status                 # Check API, Control Center allowlist, LaunchAgent, and detected apps
 nolive stop                   # Stop the background LaunchAgent without uninstalling
-nolive uninstall              # Stop LaunchAgent and restore Control Center allowlist default
+nolive uninstall              # Restore Live Activity and Control Center, then remove the LaunchAgent
 nolive hide [CLIENT_ID...]    # Hide Live Activity for all detected apps (or specific IDs)
 nolive show [CLIENT_ID...]    # Restore Live Activity for all detected apps (or specific IDs)
-```
-
-Remove the app and CLI completely:
-
-```bash
-bash scripts/install-macos.sh uninstall
 ```
 
 <details>
@@ -82,6 +115,18 @@ Pass extra flags to `nolive install` or `nolive daemon`:
 - `--verbose` — Log daemon events to stderr
 
 </details>
+
+---
+
+## Sync from upstream
+
+```bash
+git remote add upstream https://github.com/syscl/NoLive.git
+git fetch upstream
+git merge upstream/main
+```
+
+This fork changes the bundle id (`com.ctrlcmdshft.NoLive`), the installer, and CI. Keep those when resolving conflicts, then run `bash scripts/install-macos.sh` again. Keep [NOTICE](NOTICE) and the GPL-3.0-only license with every copy.
 
 ---
 
@@ -101,10 +146,10 @@ Even after opting out of Live Activities, `AXVisualSupportAgent` leaves a perman
 
 - `MenuBarAgent` reads per-app menu bar visibility from `trackedApplications` inside `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist` via `MenuBarClientCore.TrackedApplicationsPreferences`.
 - Querying the macOS 27.3 kernel (`sandbox_check_and_query_approval_category`) shows that path is governed by **`kTCCServiceSystemPolicyAppData`**—**not** Full Disk Access (`kTCCServiceSystemPolicyPrivateFolders`).
-- Once granted via `nolive grant`, `NoLive` reads and updates `trackedApplications` **in-process via `CFPreferences`** (zero `/usr/bin/defaults` subprocesses), watches the preferences directory via `DISPATCH_SOURCE_TYPE_VNODE`, and performs a live `isAllowed: true → false` transition so `MenuBarAgent` unregisters `AXVisualSupportAgent`'s icon cleanly without restarting the menu bar or touching any other system item.
+- Once granted via `nolive grant`, `NoLive` reads and updates `trackedApplications` **in-process via `CFPreferences`** (zero `/usr/bin/defaults` subprocesses), watches the preferences directory via `DISPATCH_SOURCE_TYPE_VNODE`, and performs a live `isAllowed: true → false` transition so `MenuBarAgent` unregisters `AXVisualSupportAgent`'s icon. The folder picker and any saved bookmark must resolve to that Preferences directory. If the icon is still visible, NoLive sends `SIGTERM` only to a MenuBarAgent executable under `/System/Library/CoreServices/<Name>.app/Contents/MacOS/MenuBarAgent`.
 
 ---
 
 ## License
 
-GNU General Public License v3.0 only (`GPL-3.0-only`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+GNU General Public License v3.0 only (`GPL-3.0-only`). See [LICENSE](LICENSE) and [NOTICE](NOTICE). Original project: [syscl/NoLive](https://github.com/syscl/NoLive).

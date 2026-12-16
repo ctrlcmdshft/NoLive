@@ -1,6 +1,69 @@
 //! NoLive — Hide macOS 27.3+ Protection Override Live Activities and fallback
 //! menu bar indicator natively in Rust + Objective-C++, with zero Xcode required.
 
+mod install_path {
+    use std::path::Path;
+
+    pub const BUNDLE_ID: &str = "com.ctrlcmdshft.NoLive";
+
+    pub fn is_safe_bundle_id(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes.len() > 255 {
+            return false;
+        }
+        if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+            return false;
+        }
+        let mut prev_dot = false;
+        for &byte in bytes {
+            let ok = byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.';
+            if !ok {
+                return false;
+            }
+            if byte == b'.' {
+                if prev_dot {
+                    return false;
+                }
+                prev_dot = true;
+            } else {
+                prev_dot = false;
+            }
+        }
+        true
+    }
+
+    pub fn plist_string_value(text: &str, key: &str) -> Option<String> {
+        let marker = format!("<key>{key}</key>");
+        let after = text.split_once(&marker)?.1;
+        let after_string = after.split_once("<string>")?.1;
+        let value = after_string.split_once("</string>")?.0.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_owned())
+        }
+    }
+
+    pub fn app_bundle_containing(exe: &Path) -> Option<&Path> {
+        if exe.file_name()? != "nolive" {
+            return None;
+        }
+        let macos = exe.parent()?;
+        if macos.file_name()? != "MacOS" {
+            return None;
+        }
+        let contents = macos.parent()?;
+        if contents.file_name()? != "Contents" {
+            return None;
+        }
+        let app = contents.parent()?;
+        if app.file_name()? != "NoLive.app" {
+            return None;
+        }
+        Some(app)
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("nolive is macOS 27.3+ only.");
@@ -124,6 +187,9 @@ EXAMPLES:
                     let val = args
                         .get(i)
                         .ok_or_else(|| "--exclude requires a bundle identifier".to_owned())?;
+                    if !crate::install_path::is_safe_bundle_id(val) {
+                        return Err(format!("invalid bundle identifier: {val}"));
+                    }
                     if !excluded_bundles.iter().any(|b| b == val) {
                         excluded_bundles.push(val.clone());
                     }
@@ -179,7 +245,10 @@ EXAMPLES:
             }
             "grant" => {
                 if !rest.is_empty() {
-                    return Err(format!("unexpected arguments for grant: {}", rest.join(" ")));
+                    return Err(format!(
+                        "unexpected arguments for grant: {}",
+                        rest.join(" ")
+                    ));
                 }
                 Ok(Command::Grant { direct_ui: false })
             }
@@ -369,7 +438,9 @@ EXAMPLES:
 
     fn cmd_set_live_activity(clients: &[String], hidden: bool) -> i32 {
         if !bridge::live_activity_api_available() {
-            eprintln!("error: libAccessibility private Live Activity API is unavailable on this macOS version.");
+            eprintln!(
+                "error: libAccessibility private Live Activity API is unavailable on this macOS version."
+            );
             return 1;
         }
 
@@ -441,26 +512,55 @@ EXAMPLES:
         if had_failure { 1 } else { 0 }
     }
 
-    fn resolve_install_executable() -> Result<PathBuf, String> {
-        let app_bin = PathBuf::from("/Applications/NoLive.app/Contents/MacOS/nolive");
-        if app_bin.exists() {
-            return Ok(app_bin);
+    fn app_bundle_is_trusted(app: &std::path::Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(app) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return false;
         }
-        std::env::current_exe()
-            .and_then(|p| p.canonicalize().or(Ok(p)))
-            .map_err(|e| format!("failed to resolve current executable path: {e}"))
+        let Ok(text) = std::fs::read_to_string(app.join("Contents/Info.plist")) else {
+            return false;
+        };
+        crate::install_path::plist_string_value(&text, "CFBundleIdentifier").as_deref()
+            == Some(crate::install_path::BUNDLE_ID)
+    }
+
+    fn resolve_install_executable() -> Result<PathBuf, String> {
+        if let Ok(current) = std::env::current_exe() {
+            if let Ok(canon) = current.canonicalize() {
+                if let Some(app) = crate::install_path::app_bundle_containing(&canon) {
+                    if app_bundle_is_trusted(app) {
+                        return Ok(canon);
+                    }
+                }
+            }
+        }
+        if let Some(app) = find_installed_app_bundle() {
+            let exe = app.join("Contents/MacOS/nolive");
+            if exe.is_file() {
+                return exe
+                    .canonicalize()
+                    .map_err(|e| format!("failed to resolve executable: {e}"));
+            }
+        }
+        Err(
+            "run scripts/install-macos.sh to install NoLive.app before starting the LaunchAgent"
+                .to_owned(),
+        )
     }
 
     fn find_installed_app_bundle() -> Option<PathBuf> {
-        ["/Applications/NoLive.app".to_owned()]
+        let mut candidates = vec![PathBuf::from("/Applications/NoLive.app")];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            if home.is_absolute() && home != PathBuf::from("/") {
+                candidates.push(home.join("Applications/NoLive.app"));
+            }
+        }
+        candidates
             .into_iter()
-            .chain(
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| format!("{h}/Applications/NoLive.app")),
-            )
-            .map(PathBuf::from)
-            .find(|p| p.exists())
+            .find(|path| app_bundle_is_trusted(path))
     }
 
     pub fn run() -> i32 {
@@ -491,6 +591,13 @@ EXAMPLES:
                 verbose,
                 excluded_bundles,
             } => {
+                if let Err(e) = launchagent::retire_legacy_agents() {
+                    eprintln!("warning: {e}");
+                }
+                if let Err(e) = launchagent::migrate_support_files() {
+                    eprintln!("warning: {e}");
+                }
+                bridge::migrate_legacy_preferences();
                 let cfg = DaemonConfig {
                     hide_menubar,
                     auto_hide_live_activity,
@@ -500,9 +607,7 @@ EXAMPLES:
                 bridge::run_daemon(&cfg)
             }
             Command::Grant { direct_ui } => {
-                if !direct_ui
-                    && let Some(app_bundle) = find_installed_app_bundle()
-                {
+                if !direct_ui && let Some(app_bundle) = find_installed_app_bundle() {
                     println!(
                         "Checking & requesting permissions via {}…",
                         app_bundle.display()
@@ -511,19 +616,16 @@ EXAMPLES:
                         "If prompted, approve the single-file/folder dialog(s) (no Full Disk Access required)."
                     );
                     match std::process::Command::new("/usr/bin/open")
-                        .args([
-                            "-n",
-                            "-W",
-                            "-a",
-                            &app_bundle.to_string_lossy(),
-                            "--args",
-                            "--_grant-ui",
-                        ])
+                        .args(["-n", "-W", "-a"])
+                        .arg(&app_bundle)
+                        .args(["--args", "--_grant-ui"])
                         .status()
                     {
                         Ok(st) if st.success() => {
                             if launchagent::kickstart_if_loaded() {
-                                println!("Done. Applied to running LaunchAgent (run `nolive status` to verify).");
+                                println!(
+                                    "Done. Applied to running LaunchAgent (run `nolive status` to verify)."
+                                );
                             } else {
                                 println!("Done. Start the background agent with `nolive install`.");
                             }
@@ -547,23 +649,26 @@ EXAMPLES:
                     1
                 }
             }
-            Command::Install { daemon_args } => match resolve_install_executable() {
-                Ok(exec_path) => match launchagent::install(&exec_path, &daemon_args) {
-                    Ok(plist) => {
-                        println!("Installed and started LaunchAgent: {}", plist.display());
-                        println!("  Executable: {}", exec_path.display());
-                        0
-                    }
+            Command::Install { daemon_args } => {
+                bridge::migrate_legacy_preferences();
+                match resolve_install_executable() {
+                    Ok(exec_path) => match launchagent::install(&exec_path, &daemon_args) {
+                        Ok(plist) => {
+                            println!("Installed and started LaunchAgent: {}", plist.display());
+                            println!("  Executable: {}", exec_path.display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            1
+                        }
+                    },
                     Err(e) => {
                         eprintln!("error: {e}");
                         1
                     }
-                },
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    1
                 }
-            },
+            }
             Command::Stop => match launchagent::stop() {
                 Ok(true) => {
                     println!("Stopped LaunchAgent (run `nolive install` to start again).");
@@ -579,27 +684,36 @@ EXAMPLES:
                 }
             },
             Command::Uninstall => {
-                let restored = if bridge::is_controlcenter_access_granted()
-                    && bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID) == Some(true)
-                {
+                match bridge::restore_live_activities() {
+                    1 => println!("Restored Live Activity visibility."),
+                    0 => {}
+                    _ => eprintln!("warning: could not restore Live Activity visibility."),
+                }
+                let cc_access = bridge::is_controlcenter_access_granted();
+                let cc_disallowed =
+                    bridge::is_allowlist_disallowed(DEFAULT_EXCLUDED_BUNDLE_ID) == Some(true);
+                let cc_restored = if cc_access && cc_disallowed {
                     bridge::restore_allowlist_entry(DEFAULT_EXCLUDED_BUNDLE_ID)
                 } else {
                     false
                 };
+                if cc_restored {
+                    println!("Restored Control Center menu bar entry.");
+                } else if !cc_access {
+                    eprintln!(
+                        "warning: Control Center access is not granted; the menu bar entry was left unchanged."
+                    );
+                } else if cc_disallowed {
+                    eprintln!("warning: could not restore the Control Center menu bar entry.");
+                }
+                bridge::remove_saved_access();
                 match launchagent::uninstall() {
                     Ok(Some(plist)) => {
                         println!("Stopped and removed LaunchAgent: {}", plist.display());
-                        if restored {
-                            println!("Restored Control Center menu bar allowlist default.");
-                        }
                         0
                     }
                     Ok(None) => {
-                        if restored {
-                            println!("Restored Control Center menu bar allowlist default.");
-                        } else {
-                            println!("LaunchAgent was not installed.");
-                        }
+                        println!("LaunchAgent was not installed.");
                         0
                     }
                     Err(e) => {
@@ -690,6 +804,8 @@ EXAMPLES:
             );
 
             assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--exclude", "com..bad"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--exclude", "com.foo bar"])).is_err());
         }
 
         #[test]
@@ -773,5 +889,132 @@ EXAMPLES:
         fn escapes_json_strings() {
             assert_eq!(json_escape("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
         }
+    }
+}
+
+#[cfg(test)]
+mod source_contract {
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn info_plist_identifies_this_fork() {
+        let text = include_str!("../Info.plist");
+        assert_eq!(
+            crate::install_path::plist_string_value(text, "CFBundleIdentifier").as_deref(),
+            Some(crate::install_path::BUNDLE_ID)
+        );
+        assert_eq!(
+            crate::install_path::plist_string_value(text, "LSMinimumSystemVersion").as_deref(),
+            Some("27.3")
+        );
+        assert!(!text.contains("io.nolive"));
+    }
+
+    #[test]
+    fn bundle_ids_reject_traversal_and_odd_characters() {
+        let ok = crate::install_path::is_safe_bundle_id;
+        assert!(ok("com.apple.accessibility.AXVisualSupportAgent"));
+        assert!(ok(crate::install_path::BUNDLE_ID));
+        assert!(!ok(""));
+        assert!(!ok(".com.foo"));
+        assert!(!ok("com.foo."));
+        assert!(!ok("com..foo"));
+        assert!(!ok("com.foo bar"));
+        assert!(!ok("../etc"));
+        assert!(!ok("com.foo/bar"));
+        assert!(!ok("com.foo\nbad"));
+    }
+
+    #[test]
+    fn executable_layout_requires_the_app_bundle() {
+        assert!(
+            crate::install_path::app_bundle_containing(Path::new(
+                "/Applications/NoLive.app/Contents/MacOS/nolive"
+            ))
+            .is_some()
+        );
+        assert!(
+            crate::install_path::app_bundle_containing(Path::new(
+                "/Applications/NoLive.app/Contents/MacOS/other"
+            ))
+            .is_none()
+        );
+        assert!(
+            crate::install_path::app_bundle_containing(Path::new(
+                "/Applications/Other.app/Contents/MacOS/nolive"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn installer_does_not_download_and_guards_removal() {
+        let macos = include_str!("../scripts/install-macos.sh");
+        let boot = include_str!("../scripts/install.sh");
+        for script in [macos, boot] {
+            let lower = script.to_ascii_lowercase();
+            assert!(!lower.contains("curl"));
+            assert!(!lower.contains("wget"));
+            assert!(!script.contains("releases/download"));
+        }
+        assert!(macos.contains("--locked"));
+        assert!(macos.contains("--options runtime"));
+        assert!(macos.contains("NOLIVE_CODESIGN_SHA1"));
+        assert!(macos.contains("Apple Development"));
+        assert!(macos.contains("--entitlements :-"));
+        assert!(!macos.contains("entitlements.plist"));
+
+        let bridge = include_str!("macos_bridge.mm");
+        assert!(!bridge.contains("killall"));
+        assert!(!bridge.contains("NSTask"));
+        assert!(bridge.contains("O_NOFOLLOW"));
+        assert!(bridge.contains("nolive_path_is_exact_target"));
+
+        let agent = include_str!("launchagent.rs");
+        assert!(agent.contains("com.ctrlcmdshft.NoLive"));
+        assert!(agent.contains("io.nolive.agent"));
+        assert!(agent.contains("\"/bin/launchctl\""));
+
+        let status = Command::new("/bin/bash")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("-c")
+            .arg(
+                r#"
+set -euo pipefail
+NOLIVE_INSTALL_LIB=1
+# shellcheck disable=SC1091
+source scripts/install-macos.sh
+is_sha1 "0123456789abcdef0123456789ABCDEF01234567"
+if is_sha1 "0123456789abcdef0123456789ABCDEF0123456"; then exit 1; fi
+if is_sha1 "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"; then exit 1; fi
+if is_sha1 "0123456789abcdef0123456789ABCDEF012345678"; then exit 1; fi
+picked=$(printf '%s\n' \
+  '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Example (TEAM)"' \
+  '  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Apple Development: Example (TEAM)"' \
+  | pick_apple_development)
+sha=$(printf '%s\n' "$picked" | /usr/bin/awk 'NR==1 { print; exit }')
+name=$(printf '%s\n' "$picked" | /usr/bin/awk 'NR==2 { print; exit }')
+[ "$sha" = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" ]
+[ "$name" = "Apple Development: Example (TEAM)" ]
+bad=$(printf '%s\n' '  1) CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC "Apple Developmental: Example"' | pick_apple_development)
+[ -z "$bad" ]
+tmp=$(/usr/bin/mktemp -d)
+HOME="$tmp"
+/bin/mkdir -p "$HOME/Library/Caches"
+/bin/ln -s "$HOME" "$HOME/Library/Caches/com.ctrlcmdshft.NoLive"
+remove_exact "$HOME/Library/Caches/com.ctrlcmdshft.NoLive"
+[ -d "$HOME/Library" ]
+[ ! -e "$HOME/Library/Caches/com.ctrlcmdshft.NoLive" ]
+if remove_exact /etc/passwd 2>/dev/null; then
+  echo "removed unexpected path" >&2
+  exit 1
+fi
+/bin/rm -rf "$tmp"
+"#,
+            )
+            .status()
+            .expect("bash");
+        assert!(status.success(), "installer guard test failed");
     }
 }

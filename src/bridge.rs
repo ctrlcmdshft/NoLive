@@ -46,6 +46,9 @@ unsafe extern "C" {
     fn nolive_request_required_access() -> bool;
     fn nolive_allowlist_is_disallowed(bundle_id: *const c_char) -> i32;
     fn nolive_allowlist_restore(bundle_id: *const c_char) -> bool;
+    fn nolive_restore_live_activities() -> i32;
+    fn nolive_migrate_legacy_preferences();
+    fn nolive_remove_saved_access();
     #[cfg(test)]
     fn nolive_tracked_apps_mutate_for_test(
         input: *const u8,
@@ -97,6 +100,20 @@ pub fn restore_allowlist_entry(bundle_id: &str) -> bool {
         return false;
     };
     unsafe { nolive_allowlist_restore(c_id.as_ptr()) }
+}
+
+/// `1` if at least one Live Activity was shown again, `0` if there was nothing
+/// to change, and `-1` if the preference was not writable.
+pub fn restore_live_activities() -> i32 {
+    unsafe { nolive_restore_live_activities() }
+}
+
+pub fn migrate_legacy_preferences() {
+    unsafe { nolive_migrate_legacy_preferences() }
+}
+
+pub fn remove_saved_access() {
+    unsafe { nolive_remove_saved_access() }
 }
 
 #[cfg(test)]
@@ -221,4 +238,93 @@ pub fn run_daemon(cfg: &DaemonConfig) -> i32 {
     };
 
     unsafe { nolive_daemon_run(&raw) }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use std::ffi::{CString, c_char};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    unsafe extern "C" {
+        fn nolive_path_is_exact_target(
+            candidate: *const c_char,
+            expected: *const c_char,
+            expect_directory: bool,
+        ) -> bool;
+        fn nolive_menubar_agent_resolved_path_ok(path: *const c_char) -> bool;
+    }
+
+    fn matches(candidate: &PathBuf, expected: &PathBuf, directory: bool) -> bool {
+        let left = CString::new(candidate.to_str().unwrap()).unwrap();
+        let right = CString::new(expected.to_str().unwrap()).unwrap();
+        unsafe { nolive_path_is_exact_target(left.as_ptr(), right.as_ptr(), directory) }
+    }
+
+    #[test]
+    fn menubar_agent_path_accepts_only_the_system_executable() {
+        let check = |path: &str| {
+            let value = CString::new(path).unwrap();
+            unsafe { nolive_menubar_agent_resolved_path_ok(value.as_ptr()) }
+        };
+        assert!(check(
+            "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+        ));
+        assert!(check(
+            "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/MenuBarAgent"
+        ));
+        assert!(!check(
+            "/System/Library/CoreServices/Foo/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+        ));
+        assert!(!check("/tmp/MenuBarAgent"));
+        assert!(!check(
+            "/System/Library/CoreServices/../CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+        ));
+        assert!(!check(
+            "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/Other"
+        ));
+    }
+
+    #[test]
+    fn exact_path_match_resolves_symlinks_and_rejects_neighbors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nolive-path-{nanos}"));
+        let prefs = root.join("Preferences");
+        let other = root.join("Other");
+        fs::create_dir_all(&prefs).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let plist = prefs.join("com.apple.universalaccess.plist");
+        fs::write(&plist, b"test").unwrap();
+        let link = root.join("PrefsLink");
+        symlink(&prefs, &link).unwrap();
+        let file_link = root.join("plist-link");
+        symlink(&plist, &file_link).unwrap();
+        let inside = prefs.join("other.plist");
+        fs::write(&inside, b"no").unwrap();
+        let _cleanup = scopeguard_remove(&root);
+
+        assert!(matches(&link, &prefs, true));
+        assert!(!matches(&other, &prefs, true));
+        assert!(!matches(&inside, &prefs, true));
+        assert!(!matches(&prefs, &prefs, false));
+        assert!(matches(&file_link, &plist, false));
+        assert!(!matches(&inside, &plist, false));
+        let via_dotdot = prefs.join("../Preferences");
+        assert!(matches(&via_dotdot, &prefs, true));
+    }
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scopeguard_remove(path: &PathBuf) -> RemoveOnDrop {
+        RemoveOnDrop(path.clone())
+    }
 }
