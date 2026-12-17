@@ -5,6 +5,7 @@ mod install_path {
     use std::path::Path;
 
     pub const BUNDLE_ID: &str = "com.ctrlcmdshft.NoLive";
+    pub const DEFAULT_EXCLUDED_BUNDLE_ID: &str = "com.apple.accessibility.AXVisualSupportAgent";
 
     pub fn is_safe_bundle_id(value: &str) -> bool {
         let bytes = value.as_bytes();
@@ -64,33 +65,16 @@ mod install_path {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("nolive is macOS 27.3+ only.");
-    std::process::exit(1);
-}
+mod checkout;
 
-#[cfg(target_os = "macos")]
-mod bridge;
-#[cfg(target_os = "macos")]
-mod launchagent;
+mod cli_args {
+    use crate::install_path::DEFAULT_EXCLUDED_BUNDLE_ID;
 
-#[cfg(target_os = "macos")]
-fn main() {
-    std::process::exit(cli::run());
-}
-
-#[cfg(target_os = "macos")]
-mod cli {
-    use std::path::PathBuf;
-
-    use crate::bridge::{self, DEFAULT_EXCLUDED_BUNDLE_ID, DaemonConfig};
-    use crate::launchagent;
-
-    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const USAGE_EXIT_CODE: i32 = 2;
 
     #[derive(Debug, PartialEq, Eq)]
-    enum Command {
+    pub enum Command {
         Status {
             json: bool,
         },
@@ -110,6 +94,7 @@ mod cli {
         Install {
             daemon_args: Vec<String>,
         },
+        Update,
         Stop,
         Uninstall,
         VerifyHidden {
@@ -119,8 +104,8 @@ mod cli {
         Version,
     }
 
-    fn print_usage() {
-        println!(
+    pub fn usage_text() -> String {
+        format!(
             "\
 NoLive {VERSION} — Hide macOS 27.3+ Protection Override Live Activities and fallback menu bar icon
 
@@ -129,6 +114,7 @@ USAGE:
 
 COMMANDS:
     install [OPTIONS]         Install and start background LaunchAgent
+    update                    Fast-forward the trusted checkout, verify its SSH signature, and reinstall
     grant                     Grant App Data access to Control Center prefs (no Full Disk Access)
     status [--json]           Show macOS API, Control Center allowlist, LaunchAgent, and app status
     stop                      Stop the background LaunchAgent daemon
@@ -137,18 +123,29 @@ COMMANDS:
     show [CLIENT_ID ...]      Restore Live Activity for all detected apps (or specified IDs)
     daemon [OPTIONS]          Run background agent in the foreground
 
+UPDATE:
+    nolive update             Also accepted as nolive -update and nolive --update
+                              Uses NOLIVE_SOURCE_DIR, or ~/Developer/NoLive
+                              Extra arguments are rejected
+
 DAEMON OPTIONS:
     --exclude <BUNDLE_ID>     Hide an additional menu bar bundle ID (repeatable)
     --verbose                 Print daemon events to stderr
 
 EXAMPLES:
     nolive install
+    nolive update
     nolive grant
     nolive status
     nolive stop
     nolive uninstall
 "
-        );
+        )
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn print_usage() {
+        println!("{}", usage_text());
     }
 
     struct ParsedDaemonFlags {
@@ -191,7 +188,7 @@ EXAMPLES:
         })
     }
 
-    fn parse_args(args: &[String]) -> Result<Command, String> {
+    pub fn parse_args(args: &[String]) -> Result<Command, String> {
         let Some(first) = args.first().map(String::as_str) else {
             return Ok(Command::Help);
         };
@@ -239,6 +236,15 @@ EXAMPLES:
                     daemon_args: rest.to_vec(),
                 })
             }
+            "update" | "-update" | "--update" => {
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "unexpected arguments for update: {} (usage: nolive update)",
+                        rest.join(" ")
+                    ));
+                }
+                Ok(Command::Update)
+            }
             "stop" => {
                 if !rest.is_empty() {
                     return Err(format!("unexpected arguments for stop: {}", rest.join(" ")));
@@ -264,6 +270,132 @@ EXAMPLES:
             other => Err(format!("unknown command: {other} (run `nolive --help`)")),
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn s(items: &[&str]) -> Vec<String> {
+            items.iter().map(|x| (*x).to_owned()).collect()
+        }
+
+        #[test]
+        fn parses_basic_commands() {
+            assert_eq!(parse_args(&[]).unwrap(), Command::Help);
+            assert_eq!(
+                parse_args(&s(&["status"])).unwrap(),
+                Command::Status { json: false }
+            );
+            assert_eq!(
+                parse_args(&s(&["status", "--json"])).unwrap(),
+                Command::Status { json: true }
+            );
+            assert_eq!(
+                parse_args(&s(&["grant"])).unwrap(),
+                Command::Grant { direct_ui: false }
+            );
+            assert_eq!(parse_args(&s(&["stop"])).unwrap(), Command::Stop);
+            assert_eq!(parse_args(&s(&["uninstall"])).unwrap(), Command::Uninstall);
+            assert_eq!(
+                parse_args(&s(&["hide", "com.foo.bar"])).unwrap(),
+                Command::Hide {
+                    clients: s(&["com.foo.bar"])
+                }
+            );
+        }
+
+        #[test]
+        fn parses_update_aliases_and_rejects_extra_arguments() {
+            assert_eq!(parse_args(&s(&["update"])).unwrap(), Command::Update);
+            assert_eq!(parse_args(&s(&["-update"])).unwrap(), Command::Update);
+            assert_eq!(parse_args(&s(&["--update"])).unwrap(), Command::Update);
+            assert_eq!(USAGE_EXIT_CODE, 2);
+
+            for args in [
+                ["update", "--force"].as_slice(),
+                ["-update", "main"].as_slice(),
+                ["--update", "--exclude", "com.example.extra"].as_slice(),
+                ["update", "--help"].as_slice(),
+            ] {
+                let err = parse_args(&s(args)).unwrap_err();
+                assert!(
+                    err.contains("unexpected arguments for update"),
+                    "{args:?} -> {err}"
+                );
+                assert!(err.contains("usage: nolive update"), "{err}");
+            }
+        }
+
+        #[test]
+        fn usage_documents_update_aliases() {
+            let usage = usage_text();
+            assert!(usage.contains("\n    update "));
+            assert!(usage.contains("nolive -update"));
+            assert!(usage.contains("nolive --update"));
+            assert!(usage.contains("NOLIVE_SOURCE_DIR"));
+        }
+
+        #[test]
+        fn parses_daemon_flags_and_excludes() {
+            assert_eq!(
+                parse_args(&s(&["daemon"])).unwrap(),
+                Command::Daemon {
+                    verbose: false,
+                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
+                }
+            );
+
+            assert_eq!(
+                parse_args(&s(&[
+                    "daemon",
+                    "--exclude",
+                    "com.example.extra",
+                    "--verbose",
+                ]))
+                .unwrap(),
+                Command::Daemon {
+                    verbose: true,
+                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
+                }
+            );
+
+            assert!(parse_args(&s(&["daemon", "--live-only"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--menubar-only"])).is_err());
+            assert!(
+                parse_args(&s(&["daemon", "--exclude", "/usr/libexec/GamePolicyAgent"])).is_err()
+            );
+            assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--exclude", "com..bad"])).is_err());
+            assert!(parse_args(&s(&["daemon", "--exclude", "com.foo bar"])).is_err());
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("nolive is macOS 27.3+ only.");
+    std::process::exit(1);
+}
+
+#[cfg(target_os = "macos")]
+mod bridge;
+#[cfg(target_os = "macos")]
+mod launchagent;
+
+#[cfg(target_os = "macos")]
+fn main() {
+    std::process::exit(cli::run());
+}
+
+#[cfg(target_os = "macos")]
+mod cli {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command as ProcessCommand, Stdio};
+
+    use crate::bridge::{self, DEFAULT_EXCLUDED_BUNDLE_ID, DaemonConfig};
+    use crate::checkout::{self, SyncStatus};
+    use crate::cli_args::{self, Command, USAGE_EXIT_CODE, VERSION};
+    use crate::launchagent;
 
     fn json_escape(s: &str) -> String {
         let mut out = String::with_capacity(s.len() + 2);
@@ -549,19 +681,174 @@ EXAMPLES:
             .find(|path| app_bundle_is_trusted(path))
     }
 
+    fn installed_excludes() -> Vec<String> {
+        launchagent::read_installed_excluded_bundles()
+            .into_iter()
+            .filter(|bundle_id| crate::install_path::is_safe_bundle_id(bundle_id))
+            .collect()
+    }
+
+    fn run_install_script(checkout: &Path) -> Result<(), String> {
+        let script = checkout.join("scripts").join("install.sh");
+        if !script.is_file() {
+            return Err(format!("missing installer at {}", script.display()));
+        }
+        let status = ProcessCommand::new("/bin/bash")
+            .arg(&script)
+            .current_dir(checkout)
+            .stdin(Stdio::null())
+            .status()
+            .map_err(|err| format!("failed to run scripts/install.sh: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "scripts/install.sh failed (exit {})",
+                status.code().unwrap_or(-1)
+            ))
+        }
+    }
+
+    fn applications_nolive_exe() -> Option<PathBuf> {
+        let app = Path::new("/Applications/NoLive.app");
+        if !app_bundle_is_trusted(app) {
+            return None;
+        }
+        let exe = app.join("Contents/MacOS/nolive");
+        match std::fs::symlink_metadata(&exe) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Some(exe),
+            _ => None,
+        }
+    }
+
+    fn reapply_excludes(excludes: &[String]) -> Result<(), String> {
+        if excludes.is_empty() {
+            return Ok(());
+        }
+        for bundle_id in excludes {
+            if !crate::install_path::is_safe_bundle_id(bundle_id) {
+                return Err(format!("refusing to reapply unsafe bundle id: {bundle_id}"));
+            }
+        }
+        let Some(exe) = applications_nolive_exe() else {
+            return Err(
+                "cannot reapply --exclude flags: /Applications/NoLive.app/Contents/MacOS/nolive is missing"
+                    .to_owned(),
+            );
+        };
+        let mut cmd = ProcessCommand::new(exe);
+        cmd.arg("install").stdin(Stdio::null());
+        for bundle_id in excludes {
+            cmd.arg("--exclude").arg(bundle_id);
+        }
+        let status = cmd
+            .status()
+            .map_err(|err| format!("failed to reapply --exclude flags: {err}"))?;
+        if status.success() {
+            println!("Restored {} excluded bundle id(s).", excludes.len());
+            Ok(())
+        } else {
+            Err(format!(
+                "failed to reapply --exclude flags (exit {})",
+                status.code().unwrap_or(-1)
+            ))
+        }
+    }
+
+    fn print_installed_status() -> i32 {
+        let brew = Path::new("/opt/homebrew/bin/nolive");
+        let exe = if let Some(exe) = applications_nolive_exe() {
+            exe
+        } else if brew.is_file() {
+            brew.to_path_buf()
+        } else {
+            eprintln!("error: could not find nolive to print status");
+            return 1;
+        };
+        match ProcessCommand::new(exe)
+            .arg("status")
+            .stdin(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => 0,
+            Ok(status) => {
+                eprintln!(
+                    "error: nolive status failed (exit {})",
+                    status.code().unwrap_or(-1)
+                );
+                1
+            }
+            Err(err) => {
+                eprintln!("error: failed to run nolive status: {err}");
+                1
+            }
+        }
+    }
+
+    fn reinstall_from_checkout(checkout: &Path) -> i32 {
+        let excludes = installed_excludes();
+        println!("Rebuilding and reinstalling NoLive...");
+        if let Err(err) = run_install_script(checkout) {
+            eprintln!("error: {err}");
+            return 1;
+        }
+        if !excludes.is_empty() {
+            println!("Restoring excluded bundle IDs: {}", excludes.join(", "));
+            if let Err(err) = reapply_excludes(&excludes) {
+                eprintln!("error: {err}");
+                let _ = print_installed_status();
+                return 1;
+            }
+        }
+        print_installed_status()
+    }
+
+    fn cmd_update() -> i32 {
+        let path = match checkout::source_dir_from_environment() {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 1;
+            }
+        };
+        if !path.exists() {
+            eprintln!("error: {}", checkout::missing_checkout_message(&path));
+            return 1;
+        }
+        println!("Updating NoLive from {}", path.display());
+        match checkout::sync_trusted_checkout(&path) {
+            Ok(SyncStatus::UpToDate { short_sha }) => {
+                println!("NoLive is already up to date ({short_sha}).");
+                0
+            }
+            Ok(SyncStatus::Updated { short_sha }) => {
+                println!("Fast-forwarded main to {short_sha}.");
+                if let Err(err) = checkout::validate_source_checkout(&path) {
+                    eprintln!("error: checkout changed during update: {err}");
+                    return 1;
+                }
+                reinstall_from_checkout(&path)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                1
+            }
+        }
+    }
+
     pub fn run() -> i32 {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        let cmd = match parse_args(&raw_args) {
+        let cmd = match cli_args::parse_args(&raw_args) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("error: {e}");
-                return 2;
+                return USAGE_EXIT_CODE;
             }
         };
 
         match cmd {
             Command::Help => {
-                print_usage();
+                cli_args::print_usage();
                 0
             }
             Command::Version => {
@@ -651,6 +938,7 @@ EXAMPLES:
                     }
                 }
             }
+            Command::Update => cmd_update(),
             Command::Stop => match launchagent::stop() {
                 Ok(true) => {
                     println!("Stopped LaunchAgent (run `nolive install` to start again).");
@@ -739,69 +1027,6 @@ EXAMPLES:
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        fn s(items: &[&str]) -> Vec<String> {
-            items.iter().map(|x| (*x).to_owned()).collect()
-        }
-
-        #[test]
-        fn parses_basic_commands() {
-            assert_eq!(parse_args(&[]).unwrap(), Command::Help);
-            assert_eq!(
-                parse_args(&s(&["status"])).unwrap(),
-                Command::Status { json: false }
-            );
-            assert_eq!(
-                parse_args(&s(&["status", "--json"])).unwrap(),
-                Command::Status { json: true }
-            );
-            assert_eq!(
-                parse_args(&s(&["grant"])).unwrap(),
-                Command::Grant { direct_ui: false }
-            );
-            assert_eq!(parse_args(&s(&["stop"])).unwrap(), Command::Stop);
-            assert_eq!(parse_args(&s(&["uninstall"])).unwrap(), Command::Uninstall);
-            assert_eq!(
-                parse_args(&s(&["hide", "com.foo.bar"])).unwrap(),
-                Command::Hide {
-                    clients: s(&["com.foo.bar"])
-                }
-            );
-        }
-
-        #[test]
-        fn parses_daemon_flags_and_excludes() {
-            assert_eq!(
-                parse_args(&s(&["daemon"])).unwrap(),
-                Command::Daemon {
-                    verbose: false,
-                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID]),
-                }
-            );
-
-            assert_eq!(
-                parse_args(&s(&[
-                    "daemon",
-                    "--exclude",
-                    "com.example.extra",
-                    "--verbose",
-                ]))
-                .unwrap(),
-                Command::Daemon {
-                    verbose: true,
-                    excluded_bundles: s(&[DEFAULT_EXCLUDED_BUNDLE_ID, "com.example.extra"]),
-                }
-            );
-
-            assert!(parse_args(&s(&["daemon", "--live-only"])).is_err());
-            assert!(parse_args(&s(&["daemon", "--menubar-only"])).is_err());
-            assert!(
-                parse_args(&s(&["daemon", "--exclude", "/usr/libexec/GamePolicyAgent"])).is_err()
-            );
-            assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
-            assert!(parse_args(&s(&["daemon", "--exclude", "com..bad"])).is_err());
-            assert!(parse_args(&s(&["daemon", "--exclude", "com.foo bar"])).is_err());
-        }
 
         #[test]
         fn mutates_tracked_applications_binary_plist() {

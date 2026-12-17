@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 
-pub const DEFAULT_EXCLUDED_BUNDLE_ID: &str = "com.apple.accessibility.AXVisualSupportAgent";
+pub use crate::install_path::DEFAULT_EXCLUDED_BUNDLE_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedClient {

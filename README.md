@@ -63,6 +63,27 @@ The installer signs with the hardened runtime and does not add entitlements.
 
 ---
 
+## Update
+
+```bash
+nolive update
+```
+
+`nolive -update` and `nolive --update` do the same thing. Any extra argument is a usage error.
+
+The checkout is `NOLIVE_SOURCE_DIR` when that variable is a non-empty absolute path, and `~/Developer/NoLive` otherwise. The command does not clone the repository and does not download a prebuilt binary. If that directory is missing, clone `https://github.com/ctrlcmdshft/NoLive` into `~/Developer/NoLive` (or set `NOLIVE_SOURCE_DIR`) and run `scripts/install.sh`.
+
+The directory must be a git worktree on a clean `main` branch whose `origin` is exactly one of:
+
+- `https://github.com/ctrlcmdshft/NoLive`
+- `https://github.com/ctrlcmdshft/NoLive.git`
+- `git@github.com:ctrlcmdshft/NoLive`
+- `git@github.com:ctrlcmdshft/NoLive.git`
+
+It fetches `origin`, checks the SSH signature on `origin/main`, and fast-forwards. If `main` has diverged, it stops instead of resetting. When the checkout is already at `origin/main`, it prints the short SHA and leaves the installed app alone. When the checkout moves forward, it runs `scripts/install.sh` and then applies any `--exclude` bundle IDs that were stored in `~/Library/LaunchAgents/com.ctrlcmdshft.NoLive.plist`.
+
+---
+
 ## Uninstall
 
 From the clone:
@@ -96,6 +117,7 @@ Reinstalling moves bookmarks, logs, and cache off the old `io.nolive.app` / `io.
 
 ```bash
 nolive install                # Install and start the background LaunchAgent
+nolive update                 # Fast-forward the trusted checkout, verify it, and reinstall
 nolive grant                  # Grant App Data access (no Full Disk Access) and apply immediately
 nolive status                 # Check API, Control Center allowlist, LaunchAgent, and detected apps
 nolive stop                   # Stop the background LaunchAgent without uninstalling
@@ -103,6 +125,8 @@ nolive uninstall              # Restore Live Activity and Control Center, then r
 nolive hide [CLIENT_ID...]    # Hide Live Activity for all detected apps (or specific IDs)
 nolive show [CLIENT_ID...]    # Restore Live Activity for all detected apps (or specific IDs)
 ```
+
+`nolive -update` and `nolive --update` are aliases of `nolive update`.
 
 <details>
 <summary>Optional daemon flags</summary>
