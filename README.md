@@ -2,30 +2,35 @@
   <img src="assets/icon.png" alt="NoLive App Icon" width="112">
 </p>
 
-# NoLive
+<h1 align="center">NoLive</h1>
 
-**Hide macOS 27.3+ Protection Override Live Activities and the persistent fallback menu bar icon natively in Rust + Objective-C++.**
+<p align="center">
+  <strong>Hide macOS Protection Override Live Activities and their persistent menu bar icon natively.</strong>
+  <br>
+  <sub>Rootless · No Full Disk Access · No Accessibility · No SIP changes · Fast · Lightweight · Secure</sub>
+</p>
 
 This is [ctrlcmdshft/NoLive](https://github.com/ctrlcmdshft/NoLive), a fork of [syscl/NoLive](https://github.com/syscl/NoLive) for building on your own Mac. Upstream copyright is unchanged; see [NOTICE](NOTICE). The license is GPL-3.0-only ([LICENSE](LICENSE)).
 
-Self-contained, rootless, no Full Disk Access, no SIP changes, no screen-capture overlays.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Before</strong><br>
+      <img src="assets/liveactivities_icons.png" alt="macOS 27.3 Now Playing pill next to the persistent Protection Override pill" width="380"><br>
+      <sub>Protection Override pill</sub>
+    </td>
+    <td align="center" width="50%">
+      <strong>After</strong><br>
+      <img src="assets/now_playing.png" alt="Native macOS 27 Now Playing popover with Protection Override icon hidden" width="380"><br>
+      <sub>Indicator hidden, Now Playing intact</sub>
+    </td>
+  </tr>
+</table>
 
-<p align="center">
-  <img src="assets/liveactivities_icons.png" alt="macOS 27.3 native Now Playing pill (left) and Protection Override Live Activity pill (right)" width="420">
-  <br>
-  <sub>Hides the persistent Protection Override Live Activity pill (right) and its fallback menu bar icon—while keeping native Now Playing (left), Focus / Do Not Disturb, Spotlight, Clock → Notification Center, and all other Live Activities completely untouched.</sub>
-</p>
-
-- **Minimal intrusion, native everything:** Updates macOS's built-in Control Center allowlist via `CFPreferences` instead of locking down the menu bar or faking system UI—keeping Now Playing, Focus, Spotlight, VPN, Time Machine, Clock → Notification Center, and other Live Activities **100% native** and resilient across macOS updates.
-- **No Full Disk Access & no Accessibility:** `nolive grant` uses scoped single-file/folder access (`com.apple.universalaccess.plist` + Control Center preferences)—no Full Disk Access, no Protection Override permission, no `sudo`, no SIP changes, and survives rebuilds cleanly.
-- **Tiny & event-driven:** Single ~420 KB Rust + Objective-C++ binary (zero Xcode); reacts via Darwin notifications and `VNODE` watchers with zero polling subprocesses.
-- **Clean stop & uninstall:** Stop anytime with `nolive stop`, or restore macOS defaults cleanly with `scripts/install-macos.sh uninstall`.
-
-<p align="center">
-  <img src="assets/now_playing.png" alt="Native macOS 27 Now Playing Live Activity popover with Protection Override icon hidden" width="420">
-  <br>
-  <sub>Native macOS 27 Now Playing Live Activity & popover — stays 100% native with the Protection Override pill and fallback menu bar icon gone.</sub>
-</p>
+- **Native menu bar:** Updates Control Center's built-in allowlist via `CFPreferences` with no overlays or UI hacks. Now Playing, Focus, Spotlight, VPN, Time Machine, and other Live Activities stay native.
+- **Scoped permissions:** `nolive grant` requests the universalaccess plist and the Control Center Preferences folder only. No `sudo`, no Full Disk Access. The panels accept only those exact paths.
+- **Tiny & event-driven:** Single Rust + Objective-C binary; zero polling subprocesses, zero wakeups while locked.
+- **Cleanly reversible:** Pause anytime with `nolive stop`, or restore macOS defaults with `nolive uninstall` or `scripts/install-macos.sh uninstall`.
 
 ---
 
@@ -43,7 +48,7 @@ Then grant the two preference scopes and approve only the item the panel names:
 nolive grant
 ```
 
-The script compiles with `cargo build --locked --release` and the Objective-C++ bridge, signs `NoLive.app`, installs it to `/Applications` (or `~/Applications` if `/Applications` is not writable), links the `nolive` command, and loads a per-user LaunchAgent.
+The script compiles with `cargo build --locked --release` and the Objective-C bridge, signs `NoLive.app`, installs it to `/Applications` (or `~/Applications` if `/Applications` is not writable), links the `nolive` command, and loads a per-user LaunchAgent.
 
 Requires:
 
@@ -160,7 +165,7 @@ On macOS 27.3 (`Build 26C62`), apps granted **System & App Protection Override**
 
 Inspecting `/System/Library/LaunchAgents/com.apple.accessibility.AXVisualSupportAgent.plist` and disassembling `/usr/lib/libAccessibility.dylib` (`_AXAPIUsageSetLiveActivityHiddenForClient` → `_AXAPIUsageUpdateLiveActivityHiddenClients`) showed that Apple's opt-out API reads/writes `APIUsageLiveActivityHiddenClients` in `com.apple.universalaccess` via `CFPreferences` and posts `com.apple.accessibility.api-usage.live-activity-hidden-clients.changed`.
 
-`NoLive` watches `com.apple.coregraphics.eventTapAdded` + `NSWorkspaceDidLaunchApplicationNotification` (with a low-power 10s fallback) to auto-hide newly active Protection Override apps, and verifies persistence in a fresh child process to catch silent `cfprefsd` rejections when run from an unprivileged terminal/IDE.
+`NoLive` watches `com.apple.coregraphics.eventTapAdded` and application launches, coalesces those bursts into a short settle window, and pauses background sweeps while the screen is locked. It verifies persistence in a fresh child process to catch silent `cfprefsd` rejections when run from an unprivileged terminal/IDE.
 
 ### 2. Hiding the Permanent Fallback Menu Bar Icon (Control Center `trackedApplications`)
 

@@ -41,7 +41,9 @@ jobs:
       - name: Verify Cargo.toml & Cargo.lock
         run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
 
-      - name: Run host tests
+      - name: Run platform-independent FSM and host tests
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo test --locked
 
       - name: Check formatting (advisory)
@@ -75,7 +77,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Type-check Rust + ObjC++ (-D warnings)
+      - name: Type-check Rust + Objective-C (-D warnings)
         env:
           RUSTFLAGS: -D warnings
         run: cargo check --locked --all-targets

@@ -1,5 +1,10 @@
 //! NoLive — Hide macOS 27.3+ Protection Override Live Activities and fallback
-//! menu bar indicator natively in Rust + Objective-C++, with zero Xcode required.
+//! menu bar indicator natively in Rust with a minimal Objective-C shim (zero Xcode).
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod allowlist_fsm;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod live_sweep_fsm;
 
 mod install_path {
     use std::path::Path;
@@ -70,7 +75,10 @@ mod checkout;
 mod cli_args {
     use crate::install_path::DEFAULT_EXCLUDED_BUNDLE_ID;
 
-    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const VERSION: &str = match option_env!("NOLIVE_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    };
     pub const USAGE_EXIT_CODE: i32 = 2;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -559,6 +567,7 @@ mod cli {
         let verb = if hidden { "Hidden" } else { "Shown" };
         let mut had_failure = false;
         let mut mutated: Vec<(String, Option<String>)> = Vec::new();
+        let ua_scope = bridge::UniversalAccessScope::enter();
 
         if clients.is_empty() {
             let detected = bridge::enumerate_clients();
@@ -570,7 +579,7 @@ mod cli {
                 if client.is_hidden == hidden {
                     continue;
                 }
-                if bridge::set_live_activity_hidden(&client.id, hidden) {
+                if ua_scope.set_live_activity_hidden(&client.id, hidden) {
                     mutated.push((client.id.clone(), Some(client.display_name.clone())));
                 } else {
                     had_failure = true;
@@ -598,7 +607,7 @@ mod cli {
                     );
                     continue;
                 }
-                if bridge::set_live_activity_hidden(id, hidden) {
+                if ua_scope.set_live_activity_hidden(id, hidden) {
                     mutated.push((id.clone(), None));
                 } else {
                     had_failure = true;
@@ -606,6 +615,7 @@ mod cli {
                 }
             }
         }
+        drop(ua_scope);
 
         if let Some((sample_id, _)) = mutated.first()
             && verify_persisted_hidden(sample_id) == Some(!hidden)
@@ -977,21 +987,11 @@ mod cli {
                 }
                 let cc_access = bridge::is_controlcenter_access_granted();
                 if cc_access {
-                    let disallowed: Vec<String> = bundles_to_restore
-                        .into_iter()
-                        .filter(|b| bridge::is_allowlist_disallowed(b) == Some(true))
-                        .collect();
-                    if !disallowed.is_empty() {
-                        if bridge::restore_allowlist_entries(&disallowed) {
-                            println!(
-                                "Restored Control Center menu bar allowlist ({} bundle(s)).",
-                                disallowed.len()
-                            );
-                        } else {
-                            eprintln!(
-                                "warning: could not restore the Control Center menu bar entry."
-                            );
-                        }
+                    let restored_count = bridge::restore_allowlist_entries(&bundles_to_restore);
+                    if restored_count > 0 {
+                        println!(
+                            "Restored Control Center menu bar allowlist ({restored_count} bundle(s))."
+                        );
                     }
                 } else {
                     eprintln!(
@@ -1103,6 +1103,36 @@ mod cli {
                 )
                 .is_err()
             );
+
+            // RemoveIfDisallowed leaves isAllowed=true entries intact and only removes isAllowed=false.
+            let (allowed_only, _) = bridge::mutate_tracked_apps_for_test(
+                None,
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Allow,
+            )
+            .unwrap();
+            let (still_allowed, changed_allowed) = bridge::mutate_tracked_apps_for_test(
+                Some(&allowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::RemoveIfDisallowed,
+            )
+            .unwrap();
+            assert!(!changed_allowed);
+            assert_eq!(allowed_only, still_allowed);
+
+            let (disallowed_only, _) = bridge::mutate_tracked_apps_for_test(
+                Some(&allowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::Disallow,
+            )
+            .unwrap();
+            let (_, removed_disallowed) = bridge::mutate_tracked_apps_for_test(
+                Some(&disallowed_only),
+                DEFAULT_EXCLUDED_BUNDLE_ID,
+                TrackedAppsOp::RemoveIfDisallowed,
+            )
+            .unwrap();
+            assert!(removed_disallowed);
         }
 
         #[test]
@@ -1185,11 +1215,14 @@ mod source_contract {
         assert!(macos.contains("--entitlements :-"));
         assert!(!macos.contains("entitlements.plist"));
 
-        let bridge = include_str!("macos_bridge.mm");
+        let bridge = include_str!("macos_bridge.m");
         assert!(!bridge.contains("killall"));
         assert!(!bridge.contains("NSTask"));
+        assert!(!bridge.contains("adhocBinary"));
         assert!(bridge.contains("O_NOFOLLOW"));
         assert!(bridge.contains("nolive_path_is_exact_target"));
+        assert!(bridge.contains("nolive_menubar_agent_resolved_path_ok"));
+        assert!(bridge.contains("/System/Library/CoreServices/"));
 
         let agent = include_str!("launchagent.rs");
         assert!(agent.contains("com.ctrlcmdshft.NoLive"));
