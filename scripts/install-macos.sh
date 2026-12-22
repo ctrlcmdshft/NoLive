@@ -249,14 +249,33 @@ sign_app() {
   fi
 }
 
+CLI_LINK_PATH=""
+CLI_IN_PATH=0
+
+path_contains() {
+  case ":${PATH:-}:" in
+    *":${1}:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 link_cli() {
   local target_dir="" candidate dest
+  # Prefer a writable candidate that is already on PATH so `nolive` works immediately.
   for candidate in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
-    if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+    if [ -d "$candidate" ] && [ -w "$candidate" ] && path_contains "$candidate"; then
       target_dir="$candidate"
       break
     fi
   done
+  if [ -z "$target_dir" ]; then
+    for candidate in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
+      if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+        target_dir="$candidate"
+        break
+      fi
+    done
+  fi
   if [ -z "$target_dir" ]; then
     target_dir="${HOME}/.local/bin"
     /bin/mkdir -p "$target_dir"
@@ -267,6 +286,12 @@ link_cli() {
     exit 1
   fi
   /bin/ln -sfn "$APP_BIN" "$dest"
+  CLI_LINK_PATH="$dest"
+  if path_contains "$target_dir"; then
+    CLI_IN_PATH=1
+  else
+    CLI_IN_PATH=0
+  fi
   echo "==> Linked CLI: ${dest} -> ${APP_BIN}"
 }
 
@@ -356,7 +381,15 @@ do_install() {
   echo ""
   "$APP_BIN" status
   echo ""
-  echo "Done. Run \`nolive grant\` and approve only the requested preferences item (no Full Disk Access)."
+  if [ "$CLI_IN_PATH" = "1" ]; then
+    echo "Done. Run \`nolive grant\` and approve only the requested preferences item (no Full Disk Access)."
+  else
+    local display_bin="${CLI_LINK_PATH:-$APP_BIN}"
+    case "$display_bin" in
+      "${HOME}/"*) display_bin="~/${display_bin#${HOME}/}" ;;
+    esac
+    echo "Done. Run \`${display_bin} grant\` now (or open a new Terminal and run \`nolive grant\` if that directory is on PATH) and approve only the requested preferences item (no Full Disk Access)."
+  fi
 }
 
 do_uninstall() {

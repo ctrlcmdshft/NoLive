@@ -7,13 +7,16 @@
 //! runs in milliseconds on both Linux and macOS CI with a fake monotonic clock.
 
 pub const STARTUP_FLIP_DELAY_MS: u64 = 600;
-pub const UNLOCK_SETTLE_DELAY_MS: u64 = 400;
+pub const UNLOCK_PROBE_DELAY_MS: u64 = 80;
+pub const UNLOCK_COMMIT_MARGIN_MS: u64 = 60;
+pub const UNLOCK_SETTLE_MAX_PROBES: u8 = 5;
 pub const WAKE_DELAY_MS: u64 = 1_000;
 pub const SCREENS_WAKE_DELAY_MS: u64 = 600;
 pub const SESSION_ACTIVE_DELAY_MS: u64 = 600;
 pub const APP_LAUNCH_DELAY_MS: u64 = 2_000;
 pub const LIVE_HIDDEN_DELAY_MS: u64 = 2_000;
 pub const EVENT_TAP_DELAY_MS: u64 = 2_000;
+pub const HIDDEN_CLIENTS_DELAY_MS: u64 = 600;
 pub const PENDING_RETRY_DELAY_MS: u64 = 1_000;
 pub const FLIP_DWELL_MS: u64 = 300;
 pub const AX_VERIFY_DELAY_MS: u64 = 2_500;
@@ -39,6 +42,8 @@ pub enum Reason {
     PendingRetry = 10,
     FlipDwell = 11,
     Stop = 12,
+    ScreenSaverStopped = 13,
+    HiddenClientsChanged = 14,
 }
 
 impl Reason {
@@ -57,6 +62,8 @@ impl Reason {
             9 => Self::Periodic,
             10 => Self::PendingRetry,
             11 => Self::FlipDwell,
+            13 => Self::ScreenSaverStopped,
+            14 => Self::HiddenClientsChanged,
             _ => Self::Stop,
         }
     }
@@ -77,6 +84,8 @@ impl Reason {
             Self::PendingRetry => c"pendingRetry",
             Self::FlipDwell => c"flipDwell",
             Self::Stop => c"stop",
+            Self::ScreenSaverStopped => c"screenSaverStopped",
+            Self::HiddenClientsChanged => c"hiddenClientsChanged",
         }
     }
 }
@@ -142,6 +151,18 @@ pub enum Event {
         cc_granted: bool,
     },
     ScreenUnlocked,
+    ScreenSaverStarted {
+        cc_granted: bool,
+    },
+    ScreenSaverStopped {
+        screen_locked: bool,
+    },
+    WillSleep {
+        cc_granted: bool,
+    },
+    ScreensDidSleep {
+        cc_granted: bool,
+    },
     Wake {
         screen_locked: bool,
     },
@@ -158,6 +179,9 @@ pub enum Event {
         screen_locked: bool,
     },
     EventTapAdded {
+        screen_locked: bool,
+    },
+    HiddenClientsChanged {
         screen_locked: bool,
     },
     VnodeChanged {
@@ -210,6 +234,16 @@ pub struct Actions {
     pub log_note: Option<LogNote>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockPhase {
+    /// Adaptive probing for `AXVisualSupportAgent`'s `AnyHost` recreation signal
+    /// (`attempt` in `1..=UNLOCK_SETTLE_MAX_PROBES`, capping at 400ms total).
+    Probing { attempt: u8 },
+    /// Recreation signal observed; waiting `UNLOCK_COMMIT_MARGIN_MS` for `MenuBarAgent`
+    /// to finish registering its new status-item scene before committing Disallow.
+    Committing,
+}
+
 /// Core lifecycle state. Illegal flag combinations (e.g. simultaneously flipping
 /// and pre-armed, or wedged `unlock_pending` after a superseded generation) are
 /// unrepresentable by construction.
@@ -217,10 +251,14 @@ pub struct Actions {
 enum Mode {
     #[default]
     Idle,
-    /// Pre-armed with `isAllowed = true` while the screen is locked.
+    /// Pre-armed with `isAllowed = true` while locked, sleeping, or covered by Screen Saver.
     ArmedForUnlock,
-    /// Waiting for `UNLOCK_SETTLE_DELAY_MS` after `ScreenUnlocked`.
-    UnlockSettling { generation: u64, pre_armed: bool },
+    /// Adaptively settling after unlock / wake / screen-saver stop.
+    UnlockSettling {
+        generation: u64,
+        pre_armed: bool,
+        phase: UnlockPhase,
+    },
     /// Mid-flight 2-step `true -> false` live flip waiting for dwell completion.
     Flipping {
         session_id: u64,
@@ -277,6 +315,18 @@ impl AllowlistFsm {
             Mode::UnlockSettling { generation: active, .. } => generation == active,
             _ => self.pending_check.is_some_and(|p| p.generation == generation),
         }
+    }
+
+    /// Cheap pre-I/O query: returns `true` during adaptive unlock/wake probing so the
+    /// bridge can perform the ~1us `CFPreferences` recreate check without AX IPC.
+    pub fn is_unlock_probing(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::UnlockSettling {
+                phase: UnlockPhase::Probing { .. },
+                ..
+            }
+        )
     }
 
     /// Returns `true` only when AX icon visibility can actually change the
@@ -339,9 +389,13 @@ impl AllowlistFsm {
                 }
             }
 
-            Event::ScreenLocked { cc_granted } => {
+            Event::ScreenLocked { cc_granted }
+            | Event::ScreenSaverStarted { cc_granted }
+            | Event::WillSleep { cc_granted }
+            | Event::ScreensDidSleep { cc_granted } => {
                 // Cancel any pending unlock/check/dwell/verify timers so nothing can
-                // disarm or write isAllowed=false while the screen is locked.
+                // disarm or write isAllowed=false while the screen is locked, sleeping,
+                // or covered by Screen Saver (where AXVisualSupportAgent tears down its menu extra).
                 self.schedule_gen = self.schedule_gen.wrapping_add(1);
                 self.session_id = self.session_id.wrapping_add(1);
                 self.pending_check = None;
@@ -362,50 +416,50 @@ impl AllowlistFsm {
             }
 
             Event::ScreenUnlocked => {
-                out.periodic_paused = Some(false);
+                self.enter_unlock_settling(&mut out, Reason::ScreenUnlocked);
+            }
 
-                // Leading-edge coalesce duplicate BSD + Distributed unlock notifications
-                // so the earliest +400ms settle deadline fires without extra delay.
-                if matches!(self.mode, Mode::UnlockSettling { .. }) {
-                    return out;
+            Event::ScreenSaverStopped { screen_locked } => {
+                // Moving the mouse during a locked Screen Saver dismisses the Screen Saver
+                // to reveal the Lock Screen password prompt while still locked; stay armed
+                // until ScreenUnlocked arrives.
+                if !screen_locked {
+                    self.enter_unlock_settling(&mut out, Reason::ScreenSaverStopped);
                 }
-
-                let pre_armed = matches!(self.mode, Mode::ArmedForUnlock);
-                if matches!(self.mode, Mode::Flipping { .. }) {
-                    self.session_id = self.session_id.wrapping_add(1);
-                    out.dwell_timer = TimerOp::Cancel;
-                    out.ax_verify_timer = TimerOp::Cancel;
-                }
-
-                let generation = self.schedule_check(
-                    &mut out,
-                    UNLOCK_SETTLE_DELAY_MS,
-                    Reason::ScreenUnlocked,
-                    true,
-                );
-                self.mode = Mode::UnlockSettling { generation, pre_armed };
             }
 
             Event::Wake { screen_locked } => {
-                self.schedule_if_idle(&mut out, screen_locked, WAKE_DELAY_MS, Reason::Wake, true);
+                if !screen_locked && matches!(self.mode, Mode::ArmedForUnlock) {
+                    self.enter_unlock_settling(&mut out, Reason::Wake);
+                } else {
+                    self.schedule_if_idle(&mut out, screen_locked, WAKE_DELAY_MS, Reason::Wake, true);
+                }
             }
             Event::ScreensWake { screen_locked } => {
-                self.schedule_if_idle(
-                    &mut out,
-                    screen_locked,
-                    SCREENS_WAKE_DELAY_MS,
-                    Reason::ScreensWake,
-                    true,
-                );
+                if !screen_locked && matches!(self.mode, Mode::ArmedForUnlock) {
+                    self.enter_unlock_settling(&mut out, Reason::ScreensWake);
+                } else {
+                    self.schedule_if_idle(
+                        &mut out,
+                        screen_locked,
+                        SCREENS_WAKE_DELAY_MS,
+                        Reason::ScreensWake,
+                        true,
+                    );
+                }
             }
             Event::SessionActive { screen_locked } => {
-                self.schedule_if_idle(
-                    &mut out,
-                    screen_locked,
-                    SESSION_ACTIVE_DELAY_MS,
-                    Reason::SessionActive,
-                    true,
-                );
+                if !screen_locked && matches!(self.mode, Mode::ArmedForUnlock) {
+                    self.enter_unlock_settling(&mut out, Reason::SessionActive);
+                } else {
+                    self.schedule_if_idle(
+                        &mut out,
+                        screen_locked,
+                        SESSION_ACTIVE_DELAY_MS,
+                        Reason::SessionActive,
+                        true,
+                    );
+                }
             }
             Event::AppLaunched { screen_locked } => {
                 self.schedule_if_idle(
@@ -431,6 +485,15 @@ impl AllowlistFsm {
                     screen_locked,
                     EVENT_TAP_DELAY_MS,
                     Reason::EventTapAdded,
+                    false,
+                );
+            }
+            Event::HiddenClientsChanged { screen_locked } => {
+                self.schedule_if_idle(
+                    &mut out,
+                    screen_locked,
+                    HIDDEN_CLIENTS_DELAY_MS,
+                    Reason::HiddenClientsChanged,
                     false,
                 );
             }
@@ -498,8 +561,12 @@ impl AllowlistFsm {
                 }
                 self.pending_check = None;
 
-                // If we were settling after ScreenUnlocked, transition out of UnlockSettling.
-                if let Mode::UnlockSettling { pre_armed, .. } = self.mode {
+                // If we were settling after unlock/wake/screensaver-stop, run adaptive
+                // probing before committing Disallow.
+                if let Mode::UnlockSettling {
+                    pre_armed, phase, ..
+                } = self.mode
+                {
                     if screen_locked {
                         // Locked again before the settle timer fired (even if ScreenLocked hasn't arrived yet).
                         self.mode = if pre_armed {
@@ -508,6 +575,44 @@ impl AllowlistFsm {
                             Mode::Idle
                         };
                         return out;
+                    }
+                    match phase {
+                        UnlockPhase::Probing { attempt } => {
+                            if ax_icon_visible {
+                                // AXVisualSupportAgent has already recreated its menu extra
+                                // (`AnyHost == 1`); wait only `UNLOCK_COMMIT_MARGIN_MS` for
+                                // MenuBarAgent to finish registering the new status-item scene.
+                                let next_gen = self.schedule_check(
+                                    &mut out,
+                                    UNLOCK_COMMIT_MARGIN_MS,
+                                    reason,
+                                    true,
+                                );
+                                self.mode = Mode::UnlockSettling {
+                                    generation: next_gen,
+                                    pre_armed,
+                                    phase: UnlockPhase::Committing,
+                                };
+                                return out;
+                            }
+                            if attempt < UNLOCK_SETTLE_MAX_PROBES {
+                                let next_gen = self.schedule_check(
+                                    &mut out,
+                                    UNLOCK_PROBE_DELAY_MS,
+                                    reason,
+                                    true,
+                                );
+                                self.mode = Mode::UnlockSettling {
+                                    generation: next_gen,
+                                    pre_armed,
+                                    phase: UnlockPhase::Probing {
+                                        attempt: attempt + 1,
+                                    },
+                                };
+                                return out;
+                            }
+                        }
+                        UnlockPhase::Committing => {}
                     }
                     if pre_armed {
                         if !cc_granted {
@@ -523,7 +628,7 @@ impl AllowlistFsm {
                         self.last_flip_ms = Some(now_ms);
                         self.session_id = self.session_id.wrapping_add(1);
                         out.write = Some(WriteOp::Disallow {
-                            reason: Reason::ScreenUnlocked,
+                            reason,
                             pre_armed: true,
                         });
                         out.ax_verify_timer = TimerOp::Schedule(AxVerify {
@@ -616,10 +721,13 @@ impl AllowlistFsm {
                     // runs a full 2-step live flip instead of an ineffective single write.
                     match self.mode {
                         Mode::ArmedForUnlock => self.mode = Mode::Idle,
-                        Mode::UnlockSettling { generation, .. } => {
+                        Mode::UnlockSettling {
+                            generation, phase, ..
+                        } => {
                             self.mode = Mode::UnlockSettling {
                                 generation,
                                 pre_armed: false,
+                                phase,
                             };
                         }
                         _ => {}
@@ -656,6 +764,30 @@ impl AllowlistFsm {
         }
 
         out
+    }
+
+    fn enter_unlock_settling(&mut self, out: &mut Actions, reason: Reason) {
+        out.periodic_paused = Some(false);
+
+        // Leading-edge coalesce duplicate BSD + Distributed unlock/screensaver notifications
+        // so the earliest +400ms settle deadline fires without extra delay.
+        if matches!(self.mode, Mode::UnlockSettling { .. }) {
+            return;
+        }
+
+        let pre_armed = matches!(self.mode, Mode::ArmedForUnlock);
+        if matches!(self.mode, Mode::Flipping { .. }) {
+            self.session_id = self.session_id.wrapping_add(1);
+            out.dwell_timer = TimerOp::Cancel;
+            out.ax_verify_timer = TimerOp::Cancel;
+        }
+
+        let generation = self.schedule_check(out, UNLOCK_PROBE_DELAY_MS, reason, true);
+        self.mode = Mode::UnlockSettling {
+            generation,
+            pre_armed,
+            phase: UnlockPhase::Probing { attempt: 1 },
+        };
     }
 
     fn schedule_if_idle(
@@ -765,9 +897,9 @@ impl AllowlistFsm {
             return;
         }
 
-        // Explicit screenUnlocked events are coalesced via Mode::UnlockSettling;
+        // Explicit unlock/screensaver-stop events are coalesced via Mode::UnlockSettling;
         // never drop a genuine rapid lock->unlock->lock->unlock cycle via cooldown.
-        if reason != Reason::ScreenUnlocked {
+        if reason != Reason::ScreenUnlocked && reason != Reason::ScreenSaverStopped {
             let cooldown_ms = if allow_live_flip {
                 LIVE_FLIP_COOLDOWN_MS
             } else {
@@ -929,6 +1061,11 @@ mod ffi {
                 Event::WriteFailed { op }
             }
             15 => Event::Stop { cc_granted },
+            16 => Event::ScreenSaverStarted { cc_granted },
+            17 => Event::ScreenSaverStopped { screen_locked },
+            18 => Event::HiddenClientsChanged { screen_locked },
+            19 => Event::WillSleep { cc_granted },
+            20 => Event::ScreensDidSleep { cc_granted },
             _ => return None,
         })
     }
@@ -963,6 +1100,11 @@ mod ffi {
         generation: u64,
     ) -> bool {
         !fsm.is_null() && unsafe { (*fsm).is_check_gen_live(generation) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn nolive_allowlist_fsm_is_unlock_probing(fsm: *const AllowlistFsm) -> bool {
+        !fsm.is_null() && unsafe { (*fsm).is_unlock_probing() }
     }
 
     #[unsafe(no_mangle)]
@@ -1085,7 +1227,46 @@ mod tests {
     fn scheduled(a: Actions) -> ScheduledCheck {
         match a.check_timer {
             TimerOp::Schedule(s) => s,
-            other => panic!("expected scheduled check, got {other:?}"),
+            other => panic!("expected TimerOp::Schedule(check), got {other:?}"),
+        }
+    }
+
+    /// Drives the adaptive unlock/wake probing loop until the final commit action.
+    /// If `recreate_on_probe` is `Some(k)` (1-based), simulates `AnyHost == 1` on
+    /// probe `k`, transitioning to `Committing` (+60ms) and then returning `(action, elapsed_ms)`.
+    /// If `None`, simulates `AnyHost == 0` on all probes until the 400ms max-probe cap.
+    fn drive_unlock_settle(
+        fsm: &mut AllowlistFsm,
+        mut cur: ScheduledCheck,
+        start_ms: u64,
+        recreate_on_probe: Option<u8>,
+    ) -> (Actions, u64) {
+        let mut elapsed = 0u64;
+        let mut probe = 0u8;
+        loop {
+            elapsed += cur.delay_ms;
+            let probing = fsm.is_unlock_probing();
+            let ax_visible = if probing {
+                probe += 1;
+                recreate_on_probe == Some(probe)
+            } else {
+                false
+            };
+            let act = fsm.step(
+                Event::ScheduledCheckFired {
+                    generation: cur.generation,
+                    reason: cur.reason,
+                    allow_live_flip: cur.allow_live_flip,
+                    cc_granted: true,
+                    screen_locked: false,
+                    ax_icon_visible: ax_visible,
+                },
+                start_ms + elapsed,
+            );
+            if act.write.is_some() {
+                return (act, elapsed);
+            }
+            cur = scheduled(act);
         }
     }
 
@@ -1192,24 +1373,16 @@ mod tests {
         assert_eq!(lock2.write, None);
         assert!(fsm.is_armed_for_unlock());
 
-        // Unlock schedules +400ms check.
+        // Unlock starts adaptive probing (+80ms).
         let unlock = fsm.step(Event::ScreenUnlocked, 110_000);
         assert_eq!(unlock.periodic_paused, Some(false));
         let su = scheduled(unlock);
-        assert_eq!(su.delay_ms, UNLOCK_SETTLE_DELAY_MS);
+        assert_eq!(su.delay_ms, UNLOCK_PROBE_DELAY_MS);
+        assert!(fsm.is_unlock_probing());
 
-        // At +400ms, writes isAllowed=false directly with zero dwell!
-        let apply = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: su.generation,
-                reason: su.reason,
-                allow_live_flip: su.allow_live_flip,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            110_400,
-        );
+        // When AnyHost flips on probe 1 (+80ms), commits +60ms later (140ms total, zero dwell)!
+        let (apply, elapsed) = drive_unlock_settle(&mut fsm, su, 110_000, Some(1));
+        assert_eq!(elapsed, UNLOCK_PROBE_DELAY_MS + UNLOCK_COMMIT_MARGIN_MS);
         assert_eq!(
             apply.write,
             Some(WriteOp::Disallow {
@@ -1235,16 +1408,10 @@ mod tests {
         assert_eq!(u_dnc.check_timer, TimerOp::Keep);
         assert!(fsm.is_check_gen_live(s1.generation));
 
-        let apply = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: s1.generation,
-                reason: s1.reason,
-                allow_live_flip: s1.allow_live_flip,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            60_400,
+        let (apply, elapsed) = drive_unlock_settle(&mut fsm, s1, 60_000, None);
+        assert_eq!(
+            elapsed,
+            UNLOCK_PROBE_DELAY_MS * u64::from(UNLOCK_SETTLE_MAX_PROBES)
         );
         assert_eq!(
             apply.write,
@@ -1308,17 +1475,7 @@ mod tests {
 
         // Real unlock 0.5s later succeeds cleanly with pre-armed single write.
         let su = scheduled(fsm.step(Event::ScreenUnlocked, 103_000));
-        let apply = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: su.generation,
-                reason: su.reason,
-                allow_live_flip: su.allow_live_flip,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            103_400,
-        );
+        let (apply, _) = drive_unlock_settle(&mut fsm, su, 103_000, Some(1));
         assert_eq!(
             apply.write,
             Some(WriteOp::Disallow {
@@ -1340,8 +1497,8 @@ mod tests {
         );
         let u1 = scheduled(fsm.step(Event::ScreenUnlocked, 11_000));
 
-        // Immediately lock again BEFORE u1's +400ms timer fires!
-        let lock2 = fsm.step(Event::ScreenLocked { cc_granted: true }, 11_200);
+        // Immediately lock again BEFORE u1's probe timer fires!
+        let lock2 = fsm.step(Event::ScreenLocked { cc_granted: true }, 11_040);
         assert_eq!(lock2.write, None); // still pre-armed
         assert_eq!(lock2.check_timer, TimerOp::Cancel);
         assert!(fsm.is_armed_for_unlock());
@@ -1357,24 +1514,14 @@ mod tests {
                 screen_locked: false,
                 ax_icon_visible: false,
             },
-            11_400,
+            11_080,
         );
         assert_eq!(stale_u1.write, None);
         assert!(fsm.is_armed_for_unlock());
 
         // Cycle 2: unlock at 11.8s -> must apply cleanly.
         let u2 = scheduled(fsm.step(Event::ScreenUnlocked, 11_800));
-        let apply2 = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: u2.generation,
-                reason: u2.reason,
-                allow_live_flip: u2.allow_live_flip,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            12_200,
-        );
+        let (apply2, _) = drive_unlock_settle(&mut fsm, u2, 11_800, Some(1));
         assert_eq!(
             apply2.write,
             Some(WriteOp::Disallow {
@@ -1386,17 +1533,7 @@ mod tests {
 
         // Immediate third unlock without prior lock (within 1s) is NOT dropped.
         let u3 = scheduled(fsm.step(Event::ScreenUnlocked, 12_500));
-        let apply3 = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: u3.generation,
-                reason: u3.reason,
-                allow_live_flip: u3.allow_live_flip,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            12_900,
-        );
+        let (apply3, _) = drive_unlock_settle(&mut fsm, u3, 12_500, Some(1));
         assert_eq!(
             apply3.write,
             Some(WriteOp::LiveFlipAllow {
@@ -1453,17 +1590,7 @@ mod tests {
         assert_eq!(stale_dwell.check_timer, TimerOp::Keep);
 
         // Unlock settle timer fires -> proceeds cleanly and returns to Idle after dwell.
-        let apply = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: su.generation,
-                reason: su.reason,
-                allow_live_flip: true,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            1_200,
-        );
+        let (apply, _) = drive_unlock_settle(&mut fsm, su, 800, Some(1));
         let d2 = dwell(apply);
         fsm.step(
             Event::FlipDwellCompleted {
@@ -1499,17 +1626,7 @@ mod tests {
         assert!(!fsm.is_armed_for_unlock());
 
         let su = scheduled(fsm.step(Event::ScreenUnlocked, 20_000));
-        let apply = fsm.step(
-            Event::ScheduledCheckFired {
-                generation: su.generation,
-                reason: su.reason,
-                allow_live_flip: true,
-                cc_granted: true,
-                screen_locked: false,
-                ax_icon_visible: false,
-            },
-            20_400,
-        );
+        let (apply, _) = drive_unlock_settle(&mut fsm, su, 20_000, Some(1));
         assert_eq!(
             apply.write,
             Some(WriteOp::LiveFlipAllow {
@@ -1707,6 +1824,199 @@ mod tests {
     }
 
     #[test]
+    fn screensaver_without_lock_pre_arms_and_flips_on_stop() {
+        let mut fsm = AllowlistFsm::new();
+
+        let start = fsm.step(Event::ScreenSaverStarted { cc_granted: true }, 10_000);
+        assert_eq!(start.write, Some(WriteOp::PreArmAllow));
+        assert_eq!(start.periodic_paused, Some(true));
+        assert!(fsm.is_armed_for_unlock());
+
+        // Dismiss screen saver without password lock -> adaptive probe -> single Disallow write.
+        let stop = fsm.step(
+            Event::ScreenSaverStopped {
+                screen_locked: false,
+            },
+            12_000,
+        );
+        assert_eq!(stop.periodic_paused, Some(false));
+        let sc = scheduled(stop);
+        assert_eq!(sc.delay_ms, UNLOCK_PROBE_DELAY_MS);
+        assert_eq!(sc.reason, Reason::ScreenSaverStopped);
+        assert!(sc.allow_live_flip);
+
+        let (done, elapsed) = drive_unlock_settle(&mut fsm, sc, 12_000, Some(1));
+        assert_eq!(elapsed, UNLOCK_PROBE_DELAY_MS + UNLOCK_COMMIT_MARGIN_MS);
+        assert_eq!(
+            done.write,
+            Some(WriteOp::Disallow {
+                reason: Reason::ScreenSaverStopped,
+                pre_armed: true,
+            })
+        );
+        assert_eq!(done.dwell_timer, TimerOp::Keep);
+        assert!(fsm.wants_periodic_io());
+    }
+
+    #[test]
+    fn screensaver_stop_while_still_locked_preserves_pre_arm_until_unlock() {
+        let mut fsm = AllowlistFsm::new();
+
+        let s1 = fsm.step(Event::ScreenSaverStarted { cc_granted: true }, 10_000);
+        assert_eq!(s1.write, Some(WriteOp::PreArmAllow));
+        // Lock notification arrives right after screensaver -> idempotent no-op.
+        let s2 = fsm.step(Event::ScreenLocked { cc_granted: true }, 10_020);
+        assert_eq!(s2.write, None);
+        assert!(fsm.is_armed_for_unlock());
+
+        // Moving mouse dismisses screen saver to show lock screen password prompt (still locked).
+        let stop_locked = fsm.step(
+            Event::ScreenSaverStopped {
+                screen_locked: true,
+            },
+            15_000,
+        );
+        assert_eq!(stop_locked.write, None);
+        assert_eq!(stop_locked.check_timer, TimerOp::Keep);
+        assert!(fsm.is_armed_for_unlock());
+
+        // Actual unlock completes the pre-armed single-write transition.
+        let u = fsm.step(Event::ScreenUnlocked, 18_000);
+        let sc = scheduled(u);
+        let (done, _) = drive_unlock_settle(&mut fsm, sc, 18_000, Some(1));
+        assert_eq!(
+            done.write,
+            Some(WriteOp::Disallow {
+                reason: Reason::ScreenUnlocked,
+                pre_armed: true,
+            })
+        );
+    }
+
+    #[test]
+    fn sleep_without_lock_pre_arms_and_adapts_on_wake() {
+        let mut fsm = AllowlistFsm::new();
+
+        let sleep = fsm.step(Event::WillSleep { cc_granted: true }, 10_000);
+        assert_eq!(sleep.write, Some(WriteOp::PreArmAllow));
+        assert_eq!(sleep.periodic_paused, Some(true));
+        assert!(fsm.is_armed_for_unlock());
+
+        // Duplicate ScreensDidSleep while already pre-armed is a no-op.
+        let ds = fsm.step(Event::ScreensDidSleep { cc_granted: true }, 10_010);
+        assert_eq!(ds.write, None);
+
+        // Wake while still locked must keep pre-arm intact.
+        let wake_locked = fsm.step(Event::Wake { screen_locked: true }, 20_000);
+        assert_eq!(wake_locked.check_timer, TimerOp::Keep);
+        assert!(fsm.is_armed_for_unlock());
+
+        // Unlocked wake triggers adaptive probing; slow wake sees AnyHost==1 on probe 3 (+240ms),
+        // then commits +60ms later (300ms total, single write, zero 300ms live-flip dwell).
+        let wake = fsm.step(
+            Event::Wake {
+                screen_locked: false,
+            },
+            21_000,
+        );
+        assert_eq!(wake.periodic_paused, Some(false));
+        let sc = scheduled(wake);
+        assert_eq!(sc.delay_ms, UNLOCK_PROBE_DELAY_MS);
+        assert_eq!(sc.reason, Reason::Wake);
+
+        // Duplicate ScreensWake right after Wake leading-edge coalesces without resetting timer.
+        let sw = fsm.step(
+            Event::ScreensWake {
+                screen_locked: false,
+            },
+            21_020,
+        );
+        assert_eq!(sw.check_timer, TimerOp::Keep);
+
+        let (done, elapsed) = drive_unlock_settle(&mut fsm, sc, 21_000, Some(3));
+        assert_eq!(elapsed, UNLOCK_PROBE_DELAY_MS * 3 + UNLOCK_COMMIT_MARGIN_MS);
+        assert_eq!(
+            done.write,
+            Some(WriteOp::Disallow {
+                reason: Reason::Wake,
+                pre_armed: true,
+            })
+        );
+        assert_eq!(done.dwell_timer, TimerOp::Keep);
+        assert!(fsm.wants_periodic_io());
+    }
+
+    #[test]
+    fn hidden_clients_changed_flips_when_recreated_and_never_downgrades_active() {
+        let mut fsm = AllowlistFsm::new();
+
+        // Passive hidden-clients notification schedules a 600ms check.
+        let hc = fsm.step(
+            Event::HiddenClientsChanged {
+                screen_locked: false,
+            },
+            20_000,
+        );
+        let sc = scheduled(hc);
+        assert_eq!(sc.delay_ms, HIDDEN_CLIENTS_DELAY_MS);
+        assert_eq!(sc.reason, Reason::HiddenClientsChanged);
+        assert!(!sc.allow_live_flip);
+        assert!(fsm.needs_ax_for_check(sc.allow_live_flip));
+
+        // When universal menu_extra_recreated (passed as ax_icon_visible) is true -> live flip!
+        let fired = fsm.step(
+            Event::ScheduledCheckFired {
+                generation: sc.generation,
+                reason: sc.reason,
+                allow_live_flip: sc.allow_live_flip,
+                cc_granted: true,
+                screen_locked: false,
+                ax_icon_visible: true,
+            },
+            20_600,
+        );
+        assert_eq!(
+            fired.write,
+            Some(WriteOp::LiveFlipAllow {
+                reason: Reason::HiddenClientsChanged,
+            })
+        );
+        let d = dwell(fired);
+        let finish = fsm.step(
+            Event::FlipDwellCompleted {
+                session_id: d.session_id,
+                screen_locked: false,
+            },
+            20_900,
+        );
+        assert_eq!(
+            finish.write,
+            Some(WriteOp::Disallow {
+                reason: Reason::FlipDwell,
+                pre_armed: false,
+            })
+        );
+
+        // Must never downgrade an already-pending active check (e.g. LiveActivitiesHidden).
+        let active = fsm.step(
+            Event::LiveActivitiesHidden {
+                screen_locked: false,
+            },
+            30_000,
+        );
+        let active_sc = scheduled(active);
+        assert!(active_sc.allow_live_flip);
+        let passive = fsm.step(
+            Event::HiddenClientsChanged {
+                screen_locked: false,
+            },
+            30_100,
+        );
+        assert_eq!(passive.check_timer, TimerOp::Keep);
+        assert!(fsm.is_check_gen_live(active_sc.generation));
+    }
+
+    #[test]
     fn fuzz_100k_random_interleavings_preserve_all_invariants() {
         // Deterministic xorshift64* PRNG (zero external crates).
         let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
@@ -1837,30 +2147,39 @@ mod tests {
 
             let roll = next() % 100;
             let ev = match roll {
-                0..=14 => {
+                0..=11 => {
                     locked = true;
                     Event::ScreenLocked { cc_granted }
                 }
-                15..=29 => {
+                12..=23 => {
                     locked = false;
                     Event::ScreenUnlocked
                 }
-                30..=36 => Event::Wake {
+                24..=26 => Event::ScreenSaverStarted { cc_granted },
+                27..=29 => Event::ScreenSaverStopped {
                     screen_locked: locked,
                 },
-                37..=43 => Event::ScreensWake {
+                30..=31 => Event::WillSleep { cc_granted },
+                32..=33 => Event::ScreensDidSleep { cc_granted },
+                34..=37 => Event::Wake {
+                    screen_locked: locked,
+                },
+                38..=43 => Event::ScreensWake {
                     screen_locked: locked,
                 },
                 44..=49 => Event::SessionActive {
                     screen_locked: locked,
                 },
-                50..=59 => Event::AppLaunched {
+                50..=57 => Event::AppLaunched {
                     screen_locked: locked,
                 },
-                60..=66 => Event::LiveActivitiesHidden {
+                58..=63 => Event::LiveActivitiesHidden {
                     screen_locked: locked,
                 },
-                67..=76 => Event::EventTapAdded {
+                64..=71 => Event::EventTapAdded {
+                    screen_locked: locked,
+                },
+                72..=76 => Event::HiddenClientsChanged {
                     screen_locked: locked,
                 },
                 77..=83 => Event::VnodeChanged {
@@ -1938,7 +2257,7 @@ mod tests {
             &mut verify_slot,
         );
 
-        for _ in 0..10 {
+        for _ in 0..20 {
             let next_due = [
                 check_slot.map(|(t, _)| t),
                 dwell_slot.map(|(t, _)| t),
