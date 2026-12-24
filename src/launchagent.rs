@@ -33,10 +33,6 @@ pub fn log_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join("Library/Logs").join(LOG_NAME))
 }
 
-pub fn cache_dir() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join("Library/Caches").join(BUNDLE_ID))
-}
-
 fn legacy_plist_path(label: &str) -> Result<PathBuf, String> {
     Ok(home_dir()?
         .join("Library/LaunchAgents")

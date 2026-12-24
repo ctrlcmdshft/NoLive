@@ -719,8 +719,7 @@ mod cli {
         }
     }
 
-    fn applications_nolive_exe() -> Option<PathBuf> {
-        let app = Path::new("/Applications/NoLive.app");
+    fn trusted_app_executable(app: &Path) -> Option<PathBuf> {
         if !app_bundle_is_trusted(app) {
             return None;
         }
@@ -729,6 +728,18 @@ mod cli {
             Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Some(exe),
             _ => None,
         }
+    }
+
+    fn applications_nolive_exe() -> Option<PathBuf> {
+        if let Some(exe) = trusted_app_executable(Path::new("/Applications/NoLive.app")) {
+            return Some(exe);
+        }
+        let home = std::env::var_os("HOME")?;
+        let home = PathBuf::from(home);
+        if !home.is_absolute() || home == PathBuf::from("/") {
+            return None;
+        }
+        trusted_app_executable(&home.join("Applications/NoLive.app"))
     }
 
     fn reapply_excludes(excludes: &[String]) -> Result<(), String> {
@@ -742,7 +753,7 @@ mod cli {
         }
         let Some(exe) = applications_nolive_exe() else {
             return Err(
-                "cannot reapply --exclude flags: /Applications/NoLive.app/Contents/MacOS/nolive is missing"
+                "cannot reapply --exclude flags: NoLive.app executable is missing from /Applications or ~/Applications"
                     .to_owned(),
             );
         };
