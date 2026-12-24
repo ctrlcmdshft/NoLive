@@ -437,7 +437,7 @@ mod cli {
             false
         };
         let agent_installed = launchagent::is_installed();
-        let agent_loaded = launchagent::is_loaded();
+        let agent_running = launchagent::is_running();
         let clients = bridge::enumerate_clients();
 
         if json {
@@ -460,7 +460,7 @@ mod cli {
                 cc_access,
                 allowlist_applied,
                 agent_installed,
-                agent_loaded,
+                agent_running,
                 items.join(",")
             );
             return 0;
@@ -505,7 +505,7 @@ mod cli {
             } else {
                 "not installed"
             },
-            if agent_loaded { "running" } else { "stopped" }
+            if agent_running { "running" } else { "stopped" }
         );
         println!();
 
@@ -1234,6 +1234,8 @@ mod source_contract {
         assert!(bridge.contains("nolive_path_is_exact_target"));
         assert!(bridge.contains("nolive_menubar_agent_resolved_path_ok"));
         assert!(bridge.contains("/System/Library/CoreServices/"));
+        assert!(bridge.contains("CGGetEventTapList"));
+        assert!(!bridge.contains("CGEventTapCreate"));
 
         let agent = include_str!("launchagent.rs");
         assert!(agent.contains("com.ctrlcmdshft.NoLive"));

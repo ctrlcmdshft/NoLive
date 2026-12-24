@@ -37,6 +37,9 @@ static const uint64_t kLivePeriodicLeewayMs = 5000;
 static const uint64_t kOneshotLeewayMs = 15;
 static const uint64_t kSelfWriteGraceMs = 250;
 
+// KVO context for observing cross-process DisplayInUseState updates via cfprefsd.
+static char kDisplayInUseKVOContext;
+
 static CFStringRef const kUniversalAccessDomain = CFSTR("com.apple.universalaccess");
 static CFStringRef const kDisplayInUseStateKey = CFSTR("DisplayInUseState");
 static CFStringRef const kHiddenClientsKey = CFSTR("APIUsageLiveActivityHiddenClients");
@@ -368,6 +371,15 @@ static BOOL url_is_symlink(NSURL *url) {
 @end
 
 @implementation NoLiveTargetPathPanelDelegate
+- (void)copyPath:(id)sender {
+    (void)sender;
+    if (self.allowedCanonicalPath.length == 0) return;
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    [pasteboard clearContents];
+    [pasteboard setString:self.allowedCanonicalPath.stringByAbbreviatingWithTildeInPath
+                  forType:NSPasteboardTypeString];
+}
+
 - (BOOL)panel:(id)sender shouldEnableURL:(NSURL *)url {
     (void)sender;
     nolive_debug_paths("shouldEnableURL", url.path, self.allowedCanonicalPath);
@@ -527,7 +539,9 @@ static BOOL request_scoped_access(NSString *expectedPath,
     }
 
     NSURL *expectedURL = [NSURL fileURLWithPath:expected isDirectory:expectDirectory];
-    NoLiveTargetPathPanelDelegate *delegate = [[NoLiveTargetPathPanelDelegate alloc] init];
+    // Both the panel delegate and the button target are weak references.
+    NS_VALID_UNTIL_END_OF_SCOPE NoLiveTargetPathPanelDelegate *delegate =
+        [[NoLiveTargetPathPanelDelegate alloc] init];
     delegate.allowedCanonicalPath = expected;
     delegate.expectDirectory = expectDirectory;
 
@@ -543,6 +557,12 @@ static BOOL request_scoped_access(NSString *expectedPath,
     panel.title = title;
     panel.message = message;
     panel.prompt = @"Allow Access";
+    NSButton *copyPath = [NSButton buttonWithTitle:@"Copy Path"
+                                            target:delegate
+                                            action:@selector(copyPath:)];
+    [copyPath sizeToFit];
+    panel.accessoryView = copyPath;
+    panel.accessoryViewDisclosed = YES;
 
     [NSApp activateIgnoringOtherApps:YES];
     NSModalResponse response = [panel runModal];
@@ -586,7 +606,8 @@ static BOOL request_universalaccess_write_via_ui(void) {
         kUniversalAccessBookmarkDefaultsKey,
         ^BOOL { return universalaccess_writable_silent(); },
         @"Allow Hiding Protection Override Live Activities",
-        @"Select “com.apple.universalaccess.plist” so NoLive can opt apps out of Live Activities without Full Disk Access.");
+        @"Select “com.apple.universalaccess.plist”. Other files are intentionally dimmed.\n"
+         "To jump to it, click Copy Path, then press ⇧⌘G, ⌘V and Return.");
 }
 
 static BOOL request_controlcenter_access_via_ui(void) {
@@ -1052,6 +1073,7 @@ static void timer_disarm(dispatch_source_t timer) {
 // Stage 1: Live Activity debounced sweeps
 @property (nonatomic, assign) NoLiveSweepFsm *sweepFsm;
 @property (nonatomic, strong, nullable) NSURL *universalAccessScopedURL;
+@property (nonatomic, strong, nullable) NSUserDefaults *universalAccessDefaults;
 @property (nonatomic, assign) BOOL loggedUniversalAccessDenied;
 @property (nonatomic, strong, nullable) dispatch_source_t liveSweepTimer;
 @property (nonatomic, strong, nullable) dispatch_source_t livePeriodicTimer;
@@ -1142,6 +1164,12 @@ static void timer_disarm(dispatch_source_t timer) {
 }
 
 - (void)dealloc {
+    if (_universalAccessDefaults) {
+        [_universalAccessDefaults removeObserver:self
+                                      forKeyPath:(__bridge NSString *)kDisplayInUseStateKey
+                                         context:&kDisplayInUseKVOContext];
+        _universalAccessDefaults = nil;
+    }
     if (_sweepFsm) {
         nolive_sweep_fsm_free(_sweepFsm);
         _sweepFsm = NULL;
@@ -1185,6 +1213,7 @@ static void timer_disarm(dispatch_source_t timer) {
             [self sweepLiveActivitiesWithReason:kSweepReasonStartup];
             self.livePeriodicPaused = NO;
             timer_arm_repeating(self.livePeriodicTimer, kLivePeriodicMs, kLivePeriodicLeewayMs);
+            [self setDisplayInUseObserverActive:YES];
         }
     } else {
         [self logError:@"libAccessibility private Live Activity API is unavailable on this macOS version."];
@@ -1246,6 +1275,7 @@ static void timer_disarm(dispatch_source_t timer) {
     self.allowlistDirVnodeSource = nil;
     self.liveSweepTimer = nil;
     self.livePeriodicTimer = nil;
+    [self setDisplayInUseObserverActive:NO];
 
     if (self.controlCenterScopedURL) {
         [self.controlCenterScopedURL stopAccessingSecurityScopedResource];
@@ -1359,8 +1389,10 @@ static void timer_disarm(dispatch_source_t timer) {
             self.livePeriodicPaused = wantPaused;
             if (wantPaused) {
                 timer_disarm(self.livePeriodicTimer);
+                [self setDisplayInUseObserverActive:NO];
             } else {
                 timer_arm_repeating(self.livePeriodicTimer, kLivePeriodicMs, kLivePeriodicLeewayMs);
+                [self setDisplayInUseObserverActive:YES];
             }
         }
     }
@@ -1382,24 +1414,174 @@ static void timer_disarm(dispatch_source_t timer) {
     [self applySweepAction:nolive_sweep_fsm_timer_fired(self.sweepFsm, monotonic_now_ms())];
 }
 
+- (void)setDisplayInUseObserverActive:(BOOL)active {
+    if (active) {
+        if (self.universalAccessDefaults || !self.running) return;
+        if (nolive_sweep_fsm_is_locked(self.sweepFsm) || is_screen_currently_locked()) return;
+        const LibAccessibilityAPI *api = lib_accessibility_api();
+        if (!api->get_hidden || !api->set_hidden) return;
+        NSUserDefaults *defaults = [[NSUserDefaults alloc]
+            initWithSuiteName:(__bridge NSString *)kUniversalAccessDomain];
+        if (!defaults) return;
+        [defaults addObserver:self
+                   forKeyPath:(__bridge NSString *)kDisplayInUseStateKey
+                      options:0
+                      context:&kDisplayInUseKVOContext];
+        self.universalAccessDefaults = defaults;
+    } else {
+        if (!self.universalAccessDefaults) return;
+        [self.universalAccessDefaults removeObserver:self
+                                          forKeyPath:(__bridge NSString *)kDisplayInUseStateKey
+                                             context:&kDisplayInUseKVOContext];
+        self.universalAccessDefaults = nil;
+    }
+}
+
+// Key-specific cross-process KVO on DisplayInUseState via cfprefsd: fires
+// immediately when AXVisualSupportAgent flushes its 10s debounced client list,
+// ignores NoLive's own writes to APIUsageLiveActivityHiddenClients, and detaches
+// while locked to preserve zero-wakeup lock mode.
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context != &kDisplayInUseKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    __weak NoLiveDaemonController *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NoLiveDaemonController *s = weakSelf;
+        if (s && s.running && object == s.universalAccessDefaults &&
+            !nolive_sweep_fsm_is_locked(s.sweepFsm) && !is_screen_currently_locked()) {
+            [s triggerDebouncedLiveSweep:kSweepReasonClientState];
+        }
+    });
+}
+
+- (BOOL)ensureUniversalAccessWritableSilent {
+    if (universalaccess_writable_silent()) {
+        return YES;
+    }
+    if (self.universalAccessScopedURL) {
+        [self.universalAccessScopedURL stopAccessingSecurityScopedResource];
+        self.universalAccessScopedURL = nil;
+    }
+    self.universalAccessScopedURL =
+        activate_stored_bookmark_for_key(kUniversalAccessBookmarkDefaultsKey,
+                                         universalaccess_plist_path(),
+                                         NO);
+    return universalaccess_writable_silent();
+}
+
+// Fast path on eventTapAdded: AXVisualSupportAgent presents the Live Activity
+// immediately while debouncing DisplayInUseState writes by 10s. Inspect active
+// modifying tap owners via CGGetEventTapList (registration metadata only) to
+// opt out newly launched third-party apps without installing a tap or reading
+// input events.
+- (void)checkActiveTapOwners {
+    if (!self.running || nolive_sweep_fsm_is_locked(self.sweepFsm) ||
+        is_screen_currently_locked()) {
+        return;
+    }
+    const LibAccessibilityAPI *api = lib_accessibility_api();
+    if (!api->get_hidden || !api->set_hidden) return;
+    if (![self ensureUniversalAccessWritableSilent]) return;
+
+    uint32_t tapCount = 0;
+    if (CGGetEventTapList(0, NULL, &tapCount) != kCGErrorSuccess || tapCount == 0) {
+        return;
+    }
+    enum {
+        kStackTapCap = 128,
+        kMaxTapCap = 16384,
+    };
+    if (tapCount > kMaxTapCap) return;
+
+    uint32_t cap = tapCount + 16;
+    if (cap > kMaxTapCap) cap = kMaxTapCap;
+
+    CGEventTapInformation stackTaps[kStackTapCap];
+    CGEventTapInformation *taps = stackTaps;
+    CGEventTapInformation *heapTaps = NULL;
+    if (cap > kStackTapCap) {
+        heapTaps = (CGEventTapInformation *)calloc(cap, sizeof(CGEventTapInformation));
+        if (!heapTaps) return;
+        taps = heapTaps;
+    }
+
+    uint32_t actualCount = 0;
+    if (CGGetEventTapList(cap, taps, &actualCount) != kCGErrorSuccess) {
+        free(heapTaps);
+        return;
+    }
+    if (actualCount > cap) actualCount = cap;
+
+    pid_t selfPid = getpid();
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSUInteger hiddenNow = 0;
+
+    for (uint32_t i = 0; i < actualCount; ++i) {
+        const CGEventTapInformation *tap = &taps[i];
+        if (!tap->enabled ||
+            tap->options != kCGEventTapOptionDefault ||
+            tap->tappingProcess <= 0 ||
+            tap->tappingProcess == selfPid ||
+            tap->tappingProcess == tap->processBeingTapped ||
+            tap->eventsOfInterest == 0) {
+            continue;
+        }
+
+        NSRunningApplication *app = [NSRunningApplication
+            runningApplicationWithProcessIdentifier:tap->tappingProcess];
+        NSString *bid = app.bundleIdentifier;
+        if (bid.length == 0 || [bid hasPrefix:@"com.apple."] ||
+            !bundle_id_is_safe(bid) || [seen containsObject:bid]) {
+            continue;
+        }
+        [seen addObject:bid];
+
+        CFStringRef cfID = (__bridge CFStringRef)bid;
+        if (api->get_hidden(cfID)) continue;
+
+        if (is_screen_currently_locked() || nolive_sweep_fsm_is_locked(self.sweepFsm)) {
+            break;
+        }
+
+        self.liveSelfWriteUntilMs = monotonic_now_ms() + kSelfWriteGraceMs;
+        if (api->set_hidden(cfID, true)) {
+            hiddenNow += 1;
+            if (self.verbose) {
+                NSString *display = app.localizedName;
+                if (display.length == 0) display = friendly_name_for_client(bid);
+                [self logInfo:[NSString stringWithFormat:@"auto-hid Live Activity for %@ (%@) [activeTap]",
+                               display, bid]];
+            }
+        }
+    }
+
+    free(heapTaps);
+
+    if (hiddenNow > 0) {
+        uint8_t flags = is_screen_currently_locked() ? kFsmEvFlagScreenLocked : 0;
+        [self stepAllowlistEventKind:kFsmEvLiveActivitiesHidden
+                              reason:0
+                               flags:flags
+                            failedOp:0
+                               token:0];
+    }
+}
+
 - (void)sweepLiveActivitiesWithReason:(uint8_t)reason {
     const LibAccessibilityAPI *api = lib_accessibility_api();
     if (!api->get_hidden || !api->set_hidden) return;
 
-    if (!universalaccess_writable_silent()) {
-        if (self.universalAccessScopedURL) {
-            [self.universalAccessScopedURL stopAccessingSecurityScopedResource];
-            self.universalAccessScopedURL = nil;
+    if (![self ensureUniversalAccessWritableSilent]) {
+        if (!self.loggedUniversalAccessDenied) {
+            self.loggedUniversalAccessDenied = YES;
+            [self logError:@"Universal Access preferences write not granted. Run `nolive grant` (no Full Disk Access required)."];
         }
-        self.universalAccessScopedURL =
-            activate_stored_bookmark_for_key(kUniversalAccessBookmarkDefaultsKey, universalaccess_plist_path(), NO);
-        if (!universalaccess_writable_silent()) {
-            if (!self.loggedUniversalAccessDenied) {
-                self.loggedUniversalAccessDenied = YES;
-                [self logError:@"Universal Access preferences write not granted. Run `nolive grant` (no Full Disk Access required)."];
-            }
-            return;
-        }
+        return;
     }
     self.loggedUniversalAccessDenied = NO;
 
@@ -1460,6 +1642,7 @@ static void timer_disarm(dispatch_source_t timer) {
                                      (void)t;
                                      NoLiveDaemonController *s = weakSelf;
                                      if (!s || !s.running) return;
+                                     [s checkActiveTapOwners];
                                      [s triggerDebouncedLiveSweep:kSweepReasonEventTapAdded];
                                      if (nolive_allowlist_fsm_wants_vnode_io(s.allowlistFsm)) {
                                          uint8_t flags = is_screen_currently_locked()
@@ -2150,6 +2333,18 @@ bool nolive_request_required_access(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        // The grant helper has no MainMenu.nib. Give Go to Folder its editing shortcuts.
+        if (!app.mainMenu) {
+            NSMenu *main = [NSMenu new];
+            [main addItemWithTitle:@"" action:NULL keyEquivalent:@""].submenu = [NSMenu new];
+            NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+            [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+            [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+            [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+            [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+            [main addItemWithTitle:@"Edit" action:NULL keyEquivalent:@""].submenu = edit;
+            app.mainMenu = main;
+        }
         BOOL uaOK = request_universalaccess_write_via_ui();
         BOOL ccOK = request_controlcenter_access_via_ui();
         return (uaOK && ccOK) ? true : false;
