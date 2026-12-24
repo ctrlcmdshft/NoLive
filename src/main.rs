@@ -1236,6 +1236,16 @@ mod source_contract {
         assert!(bridge.contains("/System/Library/CoreServices/"));
         assert!(bridge.contains("CGGetEventTapList"));
         assert!(!bridge.contains("CGEventTapCreate"));
+        let attach = bridge
+            .split("- (void)setDisplayInUseObserverActive:(BOOL)active {")
+            .nth(1)
+            .and_then(|rest| rest.split("- (void)observeValueForKeyPath:").next())
+            .expect("setDisplayInUseObserverActive");
+        assert!(attach.contains("nolive_sweep_fsm_is_locked(self.sweepFsm)"));
+        assert!(
+            !attach.contains("is_screen_currently_locked"),
+            "observer attach must follow the sweep FSM lock state, not a possibly stale session dictionary"
+        );
 
         let agent = include_str!("launchagent.rs");
         assert!(agent.contains("com.ctrlcmdshft.NoLive"));

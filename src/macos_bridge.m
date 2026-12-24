@@ -1417,7 +1417,10 @@ static void timer_disarm(dispatch_source_t timer) {
 - (void)setDisplayInUseObserverActive:(BOOL)active {
     if (active) {
         if (self.universalAccessDefaults || !self.running) return;
-        if (nolive_sweep_fsm_is_locked(self.sweepFsm) || is_screen_currently_locked()) return;
+        // Unlock can arrive while CGSessionCopyCurrentDictionary still reports
+        // locked. Attach from the sweep FSM lock state; applySweepAction only
+        // resumes this observer on the paused-to-running transition.
+        if (nolive_sweep_fsm_is_locked(self.sweepFsm)) return;
         const LibAccessibilityAPI *api = lib_accessibility_api();
         if (!api->get_hidden || !api->set_hidden) return;
         NSUserDefaults *defaults = [[NSUserDefaults alloc]
@@ -1480,8 +1483,7 @@ static void timer_disarm(dispatch_source_t timer) {
 // opt out newly launched third-party apps without installing a tap or reading
 // input events.
 - (void)checkActiveTapOwners {
-    if (!self.running || nolive_sweep_fsm_is_locked(self.sweepFsm) ||
-        is_screen_currently_locked()) {
+    if (!self.running || nolive_sweep_fsm_is_locked(self.sweepFsm)) {
         return;
     }
     const LibAccessibilityAPI *api = lib_accessibility_api();
@@ -1544,7 +1546,7 @@ static void timer_disarm(dispatch_source_t timer) {
         CFStringRef cfID = (__bridge CFStringRef)bid;
         if (api->get_hidden(cfID)) continue;
 
-        if (is_screen_currently_locked() || nolive_sweep_fsm_is_locked(self.sweepFsm)) {
+        if (nolive_sweep_fsm_is_locked(self.sweepFsm)) {
             break;
         }
 
