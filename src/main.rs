@@ -1246,6 +1246,43 @@ mod source_contract {
             !attach.contains("is_screen_currently_locked"),
             "observer attach must follow the sweep FSM lock state, not a possibly stale session dictionary"
         );
+        assert!(bridge.contains("kFsmEvWriteFinished"));
+        assert!(bridge.contains("armAXVisualSupportRecreateDetector"));
+        let write_op = bridge
+            .split("- (BOOL)writeAllowlistOp:(TrackedAppsOp)op didChange:(BOOL * _Nullable)outDidChange {")
+            .nth(1)
+            .and_then(|rest| rest.split("- (void)stepAllowlistEventKind:").next())
+            .expect("writeAllowlistOp");
+        assert!(
+            write_op.contains("changedCount == 0"),
+            "allowlist writes must detect no-op preference updates"
+        );
+        assert!(
+            write_op.contains("armAXVisualSupportRecreateDetector"),
+            "a no-op Disallow must still re-arm the VisibleCC recreate detector"
+        );
+        let detector = bridge
+            .split("- (BOOL)isAXVisualSupportMenuExtraRecreated {")
+            .nth(1)
+            .and_then(|rest| rest.split("- (void)installAllowlistDirVnodeWatcher").next())
+            .expect("isAXVisualSupportMenuExtraRecreated");
+        assert!(
+            detector.contains("ax_visual_support_anyhost_is_visible()"),
+            "recreate detection must honor AnyHost VisibleCC even on a fresh daemon"
+        );
+        let apply = bridge
+            .split("- (void)applyAllowlistActions:(NoLiveFsmActions)a {")
+            .nth(1)
+            .and_then(|rest| rest.split("- (void)onAllowlistCheckTimerFired").next())
+            .expect("applyAllowlistActions");
+        assert!(
+            apply.contains("kFsmEvWriteFinished"),
+            "successful allowlist writes must report whether trackedApplications changed"
+        );
+        assert!(
+            apply.contains("kFsmEvFlagPlistChanged"),
+            "WriteFinished must carry the did-change bit so a no-op pre-armed Disallow can fall back to a live flip"
+        );
 
         let agent = include_str!("launchagent.rs");
         assert!(agent.contains("com.ctrlcmdshft.NoLive"));

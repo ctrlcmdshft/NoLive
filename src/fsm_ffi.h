@@ -35,6 +35,7 @@ typedef enum {
     kFsmEvHiddenClientsChanged = 18,
     kFsmEvWillSleep = 19,
     kFsmEvScreensDidSleep = 20,
+    kFsmEvWriteFinished = 21,
 } NoLiveFsmEventKind;
 
 typedef enum {

@@ -1702,6 +1702,13 @@ static void timer_disarm(dispatch_source_t timer) {
     }
 
     if (changedCount == 0) {
+        // Even a no-op Disallow must re-arm the AnyHost recreate detector.
+        // A fresh daemon that starts with isAllowed already false otherwise
+        // never records AXVisualSupportAgent state, and VisibleCC can stay
+        // false while MenuBarAgent still shows the recreated fallback item.
+        if (op == TrackedAppsOpDisallow && self.excludesAXVisualSupport) {
+            [self armAXVisualSupportRecreateDetector];
+        }
         [self recordControlCenterPlistStat];
         return YES;
     }
@@ -1710,11 +1717,7 @@ static void timer_disarm(dispatch_source_t timer) {
     BOOL ok = write_tracked_apps_pref_data(updated);
     if (ok) {
         if (op == TrackedAppsOpDisallow && self.excludesAXVisualSupport) {
-            BOOL anyHostOK = set_ax_visual_support_visible_cc_pref(NO);
-            self.axAnyHostResetVerified = anyHostOK;
-            if (!anyHostOK) {
-                [self recordAXAnyHostPlistStat];
-            }
+            [self armAXVisualSupportRecreateDetector];
         }
         [self recordControlCenterPlistStat];
         if (outDidChange) *outDidChange = YES;
@@ -1842,6 +1845,15 @@ static void timer_disarm(dispatch_source_t timer) {
             [self stepAllowlistEventKind:kFsmEvWriteFailed
                                   reason:a.write_reason
                                    flags:failFlags
+                                failedOp:a.write_op
+                                   token:0];
+        } else {
+            uint8_t finishedFlags = (didChange ? kFsmEvFlagPlistChanged : 0) |
+                                    (preArmed ? kFsmEvFlagFailedPreArmed : 0) |
+                                    (is_screen_currently_locked() ? kFsmEvFlagScreenLocked : 0);
+            [self stepAllowlistEventKind:kFsmEvWriteFinished
+                                  reason:a.write_reason
+                                   flags:finishedFlags
                                 failedOp:a.write_op
                                    token:0];
         }
@@ -2013,10 +2025,21 @@ static void timer_disarm(dispatch_source_t timer) {
            (uint64_t)st.st_size != self.lastAXAnyHostSize;
 }
 
+- (void)armAXVisualSupportRecreateDetector {
+    BOOL anyHostOK = set_ax_visual_support_visible_cc_pref(NO);
+    self.axAnyHostResetVerified = anyHostOK;
+    // Record after our own reset so a later stat() fallback does not treat
+    // this write as AXVisualSupportAgent recreating the menu extra.
+    [self recordAXAnyHostPlistStat];
+}
+
 - (BOOL)isAXVisualSupportMenuExtraRecreated {
     if (!self.excludesAXVisualSupport) return NO;
+    // AnyHost == true is a recreate signal even before this process has
+    // verified its own VisibleCC reset (fresh daemon, Accessibility denied).
+    if (ax_visual_support_anyhost_is_visible()) return YES;
     if (self.axAnyHostResetVerified) {
-        return ax_visual_support_anyhost_is_visible();
+        return NO;
     }
     return self.hasLastAXAnyHostStat && [self axAnyHostPlistStatChanged];
 }
